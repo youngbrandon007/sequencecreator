@@ -17,9 +17,16 @@ coverage
 # Nest / Prisma
 apps/server/data/*.db
 apps/server/data/*.db-journal
+apps/server/data/*.db-wal
+apps/server/data/*.db-shm
 apps/server/.env
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
+.env
+.env.*
+!.env.example
 
 /cypress/videos/
 /cypress/screenshots/

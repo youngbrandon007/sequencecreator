@@ -8,12 +8,12 @@ import {
   onUnmounted,
   ref,
   shallowRef,
-  watch,
 } from 'vue'
 import AppButton from '@/components/ui/AppButton.vue'
 import { randomId } from '@/lib/ids'
 import {
   entryTitle,
+  getEntryEventName,
   readEntry,
   readShowSlot,
   type LiveSession,
@@ -22,30 +22,40 @@ import {
 const props = defineProps<{ session: LiveSession }>()
 
 const tick = shallowRef(0)
+const eventsTick = shallowRef(0)
 const unusedEl = ref<HTMLElement | null>(null)
 const showEl = ref<HTMLElement | null>(null)
-const boardKey = ref(0)
 let unusedSortable: Sortable | null = null
 let showSortable: Sortable | null = null
-let observer: (() => void) | null = null
+let entriesObserver: (() => void) | null = null
+let showObserver: (() => void) | null = null
+let eventsObserver: (() => void) | null = null
+let isDragging = false
+let pendingBump = false
 
 function bump() {
+  if (isDragging) {
+    pendingBump = true
+    return
+  }
   tick.value++
 }
 
-function remountBoard() {
-  unusedSortable?.destroy()
-  showSortable?.destroy()
-  unusedSortable = null
-  showSortable = null
-  boardKey.value++
-  void nextTick(setupSortables)
+function bumpEvents() {
+  eventsTick.value++
 }
 
 const entries = computed(() => {
   void tick.value
+  void eventsTick.value  // Re-compute when events change (for name updates)
   return props.session.entries.toArray().map((m) => readEntry(m))
 })
+
+// Get display name for an entry's event (looks up by eventId)
+function getEventName(entry: ReturnType<typeof readEntry>): string {
+  void eventsTick.value
+  return getEntryEventName(entry, props.session.events) || 'no event'
+}
 
 const showSlots = computed(() => {
   void tick.value
@@ -74,109 +84,145 @@ const orderedShow = computed(() =>
 )
 
 onMounted(() => {
-  observer = () => bump()
-  props.session.entries.observeDeep(observer)
-  props.session.show.observeDeep(observer)
+  entriesObserver = () => bump()
+  showObserver = () => bump()
+  eventsObserver = () => bumpEvents()
+  props.session.entries.observeDeep(entriesObserver)
+  props.session.show.observeDeep(showObserver)
+  props.session.events.observeDeep(eventsObserver)
   bump()
+  bumpEvents()
   void nextTick(setupSortables)
 })
 
 onUnmounted(() => {
-  if (observer) {
-    props.session.entries.unobserveDeep(observer)
-    props.session.show.unobserveDeep(observer)
-  }
+  if (entriesObserver) props.session.entries.unobserveDeep(entriesObserver)
+  if (showObserver) props.session.show.unobserveDeep(showObserver)
+  if (eventsObserver) props.session.events.unobserveDeep(eventsObserver)
   unusedSortable?.destroy()
   showSortable?.destroy()
 })
 
-watch([unused, orderedShow], async () => {
-  await nextTick()
-  setupSortables()
-})
+// Sortable moves DOM nodes itself; put them back so Vue stays the only
+// thing rendering the lists, then apply the change to Yjs.
+function revertDom(evt: Sortable.SortableEvent) {
+  const { item, from, oldIndex } = evt
+  item.remove()
+  from.insertBefore(item, oldIndex == null ? null : from.children[oldIndex] ?? null)
+}
+
+function nextSlotId(item: HTMLElement): string | null {
+  let el = item.nextElementSibling
+  while (el) {
+    const id = el.getAttribute('data-slot-id')
+    if (id) return id
+    el = el.nextElementSibling
+  }
+  return null
+}
 
 function setupSortables() {
-  unusedSortable?.destroy()
-  showSortable?.destroy()
   if (!unusedEl.value || !showEl.value) return
 
-  unusedSortable = Sortable.create(unusedEl.value, {
+  const common: Sortable.Options = {
     group: 'show-board',
     animation: 150,
     handle: '.handle',
     draggable: '.card',
+    forceFallback: true,
+    delay: 100,
+    delayOnTouchOnly: true,
+    touchStartThreshold: 5,
+    onStart: () => {
+      isDragging = true
+    },
+    onEnd: () => {
+      isDragging = false
+      if (pendingBump) {
+        pendingBump = false
+        tick.value++
+      }
+    },
+  }
+
+  unusedSortable = Sortable.create(unusedEl.value, {
+    ...common,
     onAdd: (evt) => {
       const slotId = evt.item.getAttribute('data-slot-id')
+      revertDom(evt)
       if (slotId) removeSlotById(slotId)
-      remountBoard()
     },
   })
 
   showSortable = Sortable.create(showEl.value, {
-    group: 'show-board',
-    animation: 150,
-    handle: '.handle',
-    draggable: '.card',
+    ...common,
     onAdd: (evt) => {
       const entryId = evt.item.getAttribute('data-entry-id')
-      if (!entryId) return
-      const to = evt.newIndex ?? props.session.show.length
-      addEntryToShow(entryId, to)
-      remountBoard()
+      const beforeSlotId = nextSlotId(evt.item)
+      revertDom(evt)
+      if (entryId) addEntryToShow(entryId, beforeSlotId)
     },
     onUpdate: (evt) => {
-      const from = evt.oldIndex
-      const to = evt.newIndex
-      if (from == null || to == null || from === to) return
-      moveShowItem(from, to)
-      remountBoard()
+      const slotId = evt.item.getAttribute('data-slot-id')
+      const beforeSlotId = nextSlotId(evt.item)
+      revertDom(evt)
+      if (slotId) moveSlot(slotId, beforeSlotId)
     },
   })
 }
 
-function addEntryToShow(entryId: string, index: number) {
+function slotIndex(slotId: string): number {
+  for (let i = 0; i < props.session.show.length; i++) {
+    const map = props.session.show.get(i)
+    if (map instanceof Y.Map && map.get('id') === slotId) return i
+  }
+  return -1
+}
+
+function newSlot(entryId: string, id = randomId()): Y.Map<unknown> {
+  const map = new Y.Map<unknown>()
+  map.set('id', id)
+  map.set('entryId', entryId)
+  return map
+}
+
+function addEntryToShow(entryId: string, beforeSlotId: string | null = null) {
   props.session.doc.transact(() => {
-    // prevent duplicates
     for (let i = 0; i < props.session.show.length; i++) {
       const slot = readShowSlot(props.session.show.get(i) as Y.Map<unknown>)
       if (slot.entryId === entryId) return
     }
-    const map = new Y.Map<unknown>()
-    map.set('id', randomId())
-    map.set('entryId', entryId)
-    const at = Math.max(0, Math.min(index, props.session.show.length))
-    props.session.show.insert(at, [map])
+    const before = beforeSlotId ? slotIndex(beforeSlotId) : -1
+    const at = before === -1 ? props.session.show.length : before
+    props.session.show.insert(at, [newSlot(entryId)])
   })
 }
 
 function removeSlotById(slotId: string) {
   props.session.doc.transact(() => {
-    for (let i = 0; i < props.session.show.length; i++) {
-      const slot = readShowSlot(props.session.show.get(i) as Y.Map<unknown>)
-      if (slot.id === slotId) {
-        props.session.show.delete(i, 1)
-        return
-      }
-    }
+    const index = slotIndex(slotId)
+    if (index !== -1) props.session.show.delete(index, 1)
   })
 }
 
-function moveShowItem(from: number, to: number) {
+function moveSlot(slotId: string, beforeSlotId: string | null) {
+  if (slotId === beforeSlotId) return
   props.session.doc.transact(() => {
-    const item = props.session.show.get(from)
-    if (!item) return
+    const from = slotIndex(slotId)
+    if (from === -1) return
+    const map = props.session.show.get(from) as Y.Map<unknown>
+    const entryId = String(map.get('entryId') ?? '')
     props.session.show.delete(from, 1)
-    props.session.show.insert(to, [item])
+    const before = beforeSlotId ? slotIndex(beforeSlotId) : -1
+    const to = before === -1 ? props.session.show.length : before
+    props.session.show.insert(to, [newSlot(entryId, slotId)])
   })
 }
 
 function addAllUnused() {
   props.session.doc.transact(() => {
     for (const entry of unused.value) {
-      const map = new Y.Map<unknown>()
-      map.set('id', randomId())
-      map.set('entryId', entry.id)
-      props.session.show.push([map])
+      props.session.show.push([newSlot(entry.id)])
     }
   })
 }
@@ -188,7 +234,7 @@ function clearShow() {
 }
 
 function addTap(entryId: string) {
-  addEntryToShow(entryId, props.session.show.length)
+  addEntryToShow(entryId)
 }
 </script>
 
@@ -196,8 +242,8 @@ function addTap(entryId: string) {
   <div class="stack">
     <div class="row bar">
       <p class="muted blurb">
-        Drag unused acts into the show order. On mobile, use
-        <strong>Add</strong> / <strong>Remove</strong> if dragging is awkward.
+        Drag unused acts into the show order using the ⋮⋮ handle, or use
+        <strong>Add</strong> / <strong>Remove</strong> buttons.
       </p>
       <div class="row">
         <AppButton variant="secondary" :disabled="!unused.length" @click="addAllUnused">
@@ -209,7 +255,7 @@ function addTap(entryId: string) {
       </div>
     </div>
 
-    <div :key="boardKey" class="board">
+    <div class="board">
       <section class="panel column">
         <h3>Unused ({{ unused.length }})</h3>
         <div ref="unusedEl" class="list">
@@ -223,11 +269,11 @@ function addTap(entryId: string) {
             <div class="body">
               <strong>{{ entryTitle(entry) }}</strong>
               <p class="muted meta">
-                {{ entry.event || 'no event' }}
+                {{ getEventName(entry) }}
                 <span v-if="entry.people.length"> · {{ entry.people.join(', ') }}</span>
               </p>
             </div>
-            <button class="btn btn-secondary tap" type="button" @click="addTap(entry.id)">
+            <button class="btn btn-secondary" type="button" @click="addTap(entry.id)">
               Add
             </button>
           </article>
@@ -250,14 +296,14 @@ function addTap(entryId: string) {
             <div class="body">
               <strong>{{ entryTitle(item.entry) }}</strong>
               <p class="muted meta">
-                {{ item.entry.event || 'no event' }}
+                {{ getEventName(item.entry) }}
                 <span v-if="item.entry.people.length">
                   · {{ item.entry.people.join(', ') }}
                 </span>
               </p>
             </div>
             <button
-              class="btn btn-ghost tap danger"
+              class="btn btn-ghost danger"
               type="button"
               @click="removeSlotById(item.slotId)"
             >
@@ -277,16 +323,17 @@ function addTap(entryId: string) {
 .bar {
   justify-content: space-between;
   align-items: flex-start;
+  gap: 6px;
 }
 .blurb {
   margin: 0;
   max-width: 36rem;
-  line-height: 1.4;
-  font-size: 0.92rem;
+  line-height: 1.35;
+  font-size: 0.8rem;
 }
 .board {
   display: grid;
-  gap: 12px;
+  gap: 8px;
 }
 @media (min-width: 860px) {
   .board {
@@ -294,61 +341,81 @@ function addTap(entryId: string) {
     align-items: start;
   }
 }
+.column {
+  padding: 8px 10px;
+}
 .column h3 {
   font-family: var(--font-sans);
-  font-size: 0.95rem;
-  margin-bottom: 10px;
+  font-size: 0.85rem;
+  margin-bottom: 8px;
 }
 .list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  min-height: 120px;
+  min-height: 80px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
 }
 .card {
   display: grid;
   grid-template-columns: auto auto 1fr auto;
-  gap: 8px;
+  gap: 6px;
   align-items: center;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 8px 10px;
-  background: var(--bg-elevated);
+  padding: 4px 8px;
+  min-height: var(--touch);
+  background: var(--bg);
+}
+.card + .card {
+  border-top: 1px solid var(--line);
 }
 .handle {
   border: 0;
   background: transparent;
   color: var(--muted);
   cursor: grab;
-  min-width: 32px;
-  min-height: 40px;
+  min-width: 28px;
+  min-height: var(--touch);
+  font-size: 0.85rem;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .num {
   font-family: var(--font-mono);
   color: var(--muted);
-  width: 1.5rem;
+  width: 1.4rem;
+  font-size: 0.8rem;
 }
 .body {
   min-width: 0;
 }
 .body strong {
   display: block;
-  font-size: 0.95rem;
+  font-size: 0.85rem;
 }
 .meta {
-  margin: 2px 0 0;
-  font-size: 0.8rem;
+  margin: 1px 0 0;
+  font-size: 0.75rem;
 }
 .empty {
-  margin: 8px 0;
-  font-size: 0.9rem;
+  margin: 0;
+  padding: 12px 8px;
+  font-size: 0.8rem;
 }
 .danger {
   color: var(--bad);
 }
-@media (min-width: 860px) {
-  .tap {
-    /* drag is primary on desktop; keep tap as backup */
-  }
+
+/* Sortable.js states */
+.card.sortable-chosen {
+  opacity: 0.9;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.15);
+}
+.card.sortable-ghost {
+  opacity: 0.4;
+}
+.handle:active {
+  cursor: grabbing;
 }
 </style>

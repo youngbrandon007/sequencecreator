@@ -1,0 +1,12 @@
+{
+	email youngbrandon007@gmail.com
+}
+
+sequencecreator.com {
+	encode gzip
+	reverse_proxy app:3001
+}
+
+www.sequencecreator.com {
+	redir https://sequencecreator.com{uri} permanent
+}

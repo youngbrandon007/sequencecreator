@@ -1,11 +1,11 @@
 const SPLIT_RE = /[,;\n]+/
 
-/** Split a free-text people field into trimmed tokens (order preserved, de-duped). */
-export function splitPeople(raw: string): string[] {
+/** Trimmed, non-empty names de-duped case-insensitively (first spelling wins, order preserved). */
+export function uniqueNames(names: string[]): string[] {
   const seen = new Set<string>()
   const out: string[] = []
-  for (const part of raw.split(SPLIT_RE)) {
-    const name = part.trim()
+  for (const raw of names) {
+    const name = raw.trim()
     if (!name) continue
     const key = name.toLowerCase()
     if (seen.has(key)) continue
@@ -13,6 +13,11 @@ export function splitPeople(raw: string): string[] {
     out.push(name)
   }
   return out
+}
+
+/** Split a free-text people field into trimmed tokens (order preserved, de-duped). */
+export function splitPeople(raw: string): string[] {
+  return uniqueNames(raw.split(SPLIT_RE))
 }
 
 export function joinPeople(people: string[]): string {
@@ -50,16 +55,7 @@ export function autocompleteCandidates(
         name.toLowerCase().startsWith(q) && name.toLowerCase() !== q,
     )
     .sort((a, b) => a.length - b.length || a.localeCompare(b))
-
-  const seen = new Set<string>()
-  const out: string[] = []
-  for (const m of matches) {
-    const k = m.toLowerCase()
-    if (seen.has(k)) continue
-    seen.add(k)
-    out.push(m)
-  }
-  return out
+  return uniqueNames(matches)
 }
 
 export function applyAutocomplete(

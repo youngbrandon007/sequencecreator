@@ -6,13 +6,17 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { HttpAdapterHost } from '@nestjs/core';
-import type { IncomingMessage } from 'http';
+import type { IncomingMessage, Server } from 'http';
 import type { Duplex } from 'stream';
 import { WebSocketServer, type WebSocket } from 'ws';
 import {
-  isValidJoinCode,
-  normalizeJoinCode,
-} from '../common/utils/alphabet';
+  isWsOriginAllowed,
+  parseCorsOrigin,
+  trustedForwardedHost,
+} from '../common/http/cors';
+import { clientIpFromUpgrade } from '../common/rate-limit/client-ip';
+import { RateLimitService } from '../common/rate-limit/rate-limit.service';
+import { isValidJoinCode, normalizeJoinCode } from '../common/utils/alphabet';
 import type { AppConfig } from '../config/configuration';
 import { SessionsService } from '../sessions/sessions.service';
 import { RoomService } from './room.service';
@@ -22,21 +26,33 @@ import { YjsConnectionService } from './yjs-connection.service';
 export class YjsGateway implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(YjsGateway.name);
   private wss: WebSocketServer | null = null;
+  private allowedOrigins: true | string[] = true;
   private upgradeHandler:
-    | ((req: IncomingMessage, socket: Duplex, head: Buffer) => void)
-    | null = null;
+    ((req: IncomingMessage, socket: Duplex, head: Buffer) => void) | null =
+    null;
 
   constructor(
     private readonly httpAdapterHost: HttpAdapterHost,
     private readonly sessions: SessionsService,
     private readonly rooms: RoomService,
     private readonly connections: YjsConnectionService,
+    private readonly rateLimits: RateLimitService,
     private readonly config: ConfigService<AppConfig, true>,
   ) {}
 
+  private httpServer(): Server {
+    return this.httpAdapterHost.httpAdapter.getHttpServer() as Server;
+  }
+
   onModuleInit(): void {
-    const httpServer = this.httpAdapterHost.httpAdapter.getHttpServer();
-    this.wss = new WebSocketServer({ noServer: true });
+    const httpServer = this.httpServer();
+    this.allowedOrigins = parseCorsOrigin(
+      this.config.get('corsOrigin', { infer: true }),
+    );
+    this.wss = new WebSocketServer({
+      noServer: true,
+      maxPayload: this.config.get('maxWsPayloadBytes', { infer: true }),
+    });
 
     this.upgradeHandler = (request, socket, head) => {
       void this.handleUpgrade(request, socket, head);
@@ -46,7 +62,7 @@ export class YjsGateway implements OnModuleInit, OnModuleDestroy {
   }
 
   onModuleDestroy(): void {
-    const httpServer = this.httpAdapterHost.httpAdapter.getHttpServer();
+    const httpServer = this.httpServer();
     if (this.upgradeHandler) {
       httpServer.off('upgrade', this.upgradeHandler);
       this.upgradeHandler = null;
@@ -62,11 +78,43 @@ export class YjsGateway implements OnModuleInit, OnModuleDestroy {
     socket: Duplex,
     head: Buffer,
   ): Promise<void> {
+    // Guard against ECONNRESET while async lookup/room load runs before `ws`
+    // attaches its own socket listeners.
+    const onSocketError = () => socket.destroy();
+    socket.on('error', onSocketError);
     try {
       const host = request.headers.host ?? 'localhost';
       const url = new URL(request.url ?? '/', `http://${host}`);
       const match = url.pathname.match(/^\/yjs\/([^/]+)\/?$/);
       if (!match) {
+        // Nothing else handles upgrades; an unanswered socket would leak.
+        this.reject(socket, 404, 'Not Found');
+        return;
+      }
+
+      const trustProxy = this.config.get('trustProxy', { infer: true });
+      const limit = this.rateLimits.hit(
+        'ws',
+        clientIpFromUpgrade(request, trustProxy),
+      );
+      if (!limit.allowed) {
+        this.reject(socket, 429, 'Too Many Requests', {
+          'Retry-After': String(
+            Math.max(1, Math.ceil(limit.retryAfterMs / 1000)),
+          ),
+        });
+        return;
+      }
+
+      if (
+        !isWsOriginAllowed(
+          this.allowedOrigins,
+          request.headers.origin,
+          request.headers.host,
+          trustedForwardedHost(request.headers['x-forwarded-host'], trustProxy),
+        )
+      ) {
+        this.reject(socket, 403, 'Forbidden');
         return;
       }
 
@@ -97,6 +145,7 @@ export class YjsGateway implements OnModuleInit, OnModuleDestroy {
         return;
       }
 
+      socket.off('error', onSocketError);
       this.wss.handleUpgrade(request, socket, head, (ws: WebSocket) => {
         this.connections.attach(ws, room);
         this.logger.debug(
@@ -112,9 +161,19 @@ export class YjsGateway implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private reject(socket: Duplex, status: number, reason: string): void {
+  private reject(
+    socket: Duplex,
+    status: number,
+    reason: string,
+    headers: Record<string, string> = {},
+  ): void {
+    const extra = Object.entries(headers)
+      .map(([name, value]) => `${name}: ${value}\r\n`)
+      .join('');
     try {
-      socket.write(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\n\r\n`);
+      socket.write(
+        `HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\n${extra}\r\n`,
+      );
     } catch {
       // ignore
     }

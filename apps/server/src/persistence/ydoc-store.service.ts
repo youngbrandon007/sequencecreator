@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Prisma } from '@prisma/client';
 import * as Y from 'yjs';
 import type { AppConfig } from '../config/configuration';
 import { CompactionService } from './compaction.service';
@@ -8,7 +9,10 @@ import { PrismaService } from './prisma.service';
 @Injectable()
 export class YdocStoreService {
   private readonly logger = new Logger(YdocStoreService.name);
-  /** Serialize persist writes per session so unload can await a flush. */
+  /**
+   * Per-session queue for every write (updates and compaction), so an update
+   * can never be inserted between a snapshot encode and its `deleteMany`.
+   */
   private readonly writeChains = new Map<string, Promise<void>>();
 
   constructor(
@@ -56,9 +60,18 @@ export class YdocStoreService {
     }
   }
 
-  async saveSnapshot(code: string, doc: Y.Doc): Promise<void> {
-    await this.flush(code);
-    await this.compaction.compactFromDoc(code, doc);
+  /** Queued behind (and ahead of) any persist writes for the same session. */
+  saveSnapshot(code: string, doc: Y.Doc): Promise<void> {
+    return this.enqueue(code, async () => {
+      const state = Y.encodeStateAsUpdate(doc);
+      const maxDocBytes = this.config.get('maxDocBytes', { infer: true });
+      if (state.byteLength > maxDocBytes) {
+        this.logger.warn(
+          `Session ${code} snapshot is ${state.byteLength}B (limit ${maxDocBytes}B)`,
+        );
+      }
+      await this.compaction.saveState(code, state);
+    }).catch((err: unknown) => this.ignoreIfSessionGone(code, err));
   }
 
   async flush(code: string): Promise<void> {
@@ -71,21 +84,50 @@ export class YdocStoreService {
       if (origin === 'ydoc-store-load') {
         return;
       }
-      const previous = this.writeChains.get(code) ?? Promise.resolve();
-      const next = previous
-        .catch(() => undefined)
-        .then(() => this.storeUpdate(code, update))
+      this.enqueue(code, () => this.storeUpdate(code, update))
+        .catch((err: unknown) => this.ignoreIfSessionGone(code, err))
         .catch((err: unknown) => {
           this.logger.error(
             `Failed to persist update for ${code}`,
             err instanceof Error ? err.stack : String(err),
           );
         });
-      this.writeChains.set(code, next);
     };
     doc.on('update', handler);
     return () => {
       doc.off('update', handler);
     };
+  }
+
+  /**
+   * Queued writes can land after `DELETE /api/sessions/:code`; the only
+   * foreign keys point at Session, so P2003/P2025 mean there is nothing to keep.
+   */
+  private ignoreIfSessionGone(code: string, err: unknown): void {
+    if (
+      err instanceof Prisma.PrismaClientKnownRequestError &&
+      (err.code === 'P2003' || err.code === 'P2025')
+    ) {
+      this.logger.debug(`Dropped write for deleted session ${code}`);
+      return;
+    }
+    throw err;
+  }
+
+  /** Runs `task` after every earlier write for `code`; failures stay isolated. */
+  private enqueue<T>(code: string, task: () => Promise<T>): Promise<T> {
+    const previous = this.writeChains.get(code) ?? Promise.resolve();
+    const result = previous.then(task);
+    const next = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.writeChains.set(code, next);
+    void next.then(() => {
+      if (this.writeChains.get(code) === next) {
+        this.writeChains.delete(code);
+      }
+    });
+    return result;
   }
 }

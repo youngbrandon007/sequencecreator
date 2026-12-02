@@ -11,7 +11,8 @@ import { isValidJoinCode, normalizeJoinCode } from '../utils/alphabet';
 @Injectable()
 export class ParseJoinCodePipe implements PipeTransform<string, string> {
   constructor(
-    @Inject(ConfigService) private readonly config: ConfigService<AppConfig, true>,
+    @Inject(ConfigService)
+    private readonly config: ConfigService<AppConfig, true>,
   ) {}
 
   transform(value: string): string {

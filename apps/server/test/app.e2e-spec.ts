@@ -1,26 +1,13 @@
-import { INestApplication, ValidationPipe } from '@nestjs/common';
-import { Test, TestingModule } from '@nestjs/testing';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import request from 'supertest';
-import { App } from 'supertest/types';
-import { AppModule } from '../src/app.module';
+import type { SessionResponseDto } from '../src/sessions/dto/session-response.dto';
+import { createTestApp } from './utils/app';
 
 describe('SessionsController (e2e)', () => {
-  let app: INestApplication<App>;
+  let app: NestExpressApplication;
 
   beforeEach(async () => {
-    const moduleFixture: TestingModule = await Test.createTestingModule({
-      imports: [AppModule],
-    }).compile();
-
-    app = moduleFixture.createNestApplication();
-    app.useGlobalPipes(
-      new ValidationPipe({
-        whitelist: true,
-        transform: true,
-        forbidNonWhitelisted: true,
-      }),
-    );
-    await app.init();
+    app = await createTestApp();
   });
 
   afterEach(async () => {
@@ -32,30 +19,35 @@ describe('SessionsController (e2e)', () => {
       .post('/api/sessions')
       .send({ title: 'Test show' })
       .expect(201);
+    const session = created.body as SessionResponseDto;
 
-    expect(created.body.code).toMatch(/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$/);
-    expect(created.body.title).toBe('Test show');
+    expect(session.code).toMatch(/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$/);
+    expect(session.title).toBe('Test show');
 
     await request(app.getHttpServer())
-      .get(`/api/sessions/${created.body.code}`)
+      .get(`/api/sessions/${session.code}`)
       .expect(200)
       .expect((res) => {
-        expect(res.body.code).toBe(created.body.code);
+        expect((res.body as SessionResponseDto).code).toBe(session.code);
       });
 
     await request(app.getHttpServer())
-      .delete(`/api/sessions/${created.body.code}`)
+      .delete(`/api/sessions/${session.code}`)
       .expect(204);
 
     await request(app.getHttpServer())
-      .get(`/api/sessions/${created.body.code}`)
+      .get(`/api/sessions/${session.code}`)
+      .expect(404);
+
+    await request(app.getHttpServer())
+      .delete(`/api/sessions/${session.code}`)
       .expect(404);
   });
 
-  it('health returns ok', async () => {
+  it('health returns ok with room stats', async () => {
     await request(app.getHttpServer())
       .get('/health')
       .expect(200)
-      .expect({ status: 'ok' });
+      .expect({ status: 'ok', rooms: 0, connections: 0 });
   });
 });

@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { useRouter } from 'vue-router'
 import AppButton from '@/components/ui/AppButton.vue'
 import { createSession, fetchSession } from '@/lib/session'
 
-const emit = defineEmits<{
-  joined: [payload: { code: string; title: string | null }]
-}>()
+const router = useRouter()
+
+function open(code: string) {
+  router.push({ path: `/s/${code}` })
+}
 
 const title = ref('')
 const joinCode = ref('')
@@ -17,7 +20,7 @@ async function onCreate() {
   error.value = ''
   try {
     const session = await createSession(title.value.trim() || undefined)
-    emit('joined', { code: session.code, title: session.title })
+    open(session.code)
   } catch (e) {
     error.value = e instanceof Error ? e.message : 'Could not create session'
   } finally {
@@ -26,12 +29,16 @@ async function onCreate() {
 }
 
 async function onJoin() {
+  const code = joinCode.value.trim().toUpperCase()
+  if (!code) {
+    error.value = 'Enter a join code.'
+    return
+  }
   busy.value = true
   error.value = ''
   try {
-    const code = joinCode.value.trim().toUpperCase()
     const session = await fetchSession(code)
-    emit('joined', { code: session.code, title: session.title })
+    open(session.code)
   } catch (e) {
     error.value = e instanceof Error ? e.message : 'Could not join session'
   } finally {
@@ -41,7 +48,7 @@ async function onJoin() {
 </script>
 
 <template>
-  <section class="lobby">
+  <section class="lobby app-shell">
     <h1>Sequence Creator</h1>
     <p class="lede muted">
       Collaborative show sequencing. Create a session, share the code, and edit
@@ -85,13 +92,14 @@ async function onJoin() {
 
 <style scoped>
 .lobby h1 {
-  font-size: clamp(1.8rem, 4vw, 2.4rem);
-  margin-bottom: 8px;
+  font-size: clamp(1.5rem, 4vw, 2rem);
+  margin-bottom: 6px;
 }
 .lede {
-  margin: 0 0 24px;
+  margin: 0 0 16px;
   max-width: 36rem;
-  line-height: 1.45;
+  line-height: 1.4;
+  font-size: 0.9rem;
 }
 .align-end {
   align-self: end;
@@ -99,5 +107,6 @@ async function onJoin() {
 .error {
   color: var(--bad);
   margin: 0;
+  font-size: 0.85rem;
 }
 </style>

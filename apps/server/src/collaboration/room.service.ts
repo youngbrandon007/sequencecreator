@@ -7,6 +7,7 @@ import {
 } from 'y-protocols/awareness';
 import * as syncProtocol from 'y-protocols/sync';
 import type { WebSocket } from 'ws';
+import * as Y from 'yjs';
 import { YdocStoreService } from '../persistence/ydoc-store.service';
 import type { RoomState } from './types/room-state';
 
@@ -49,8 +50,10 @@ export class RoomService implements OnModuleDestroy {
     const awareness = new Awareness(doc);
     const conns = new Map<WebSocket, Set<number>>();
     const unbindPersistence = this.ydocStore.bindPersistence(code, doc);
+    const approxDocBytes = Y.encodeStateAsUpdate(doc).byteLength;
 
     const docUpdateHandler = (update: Uint8Array, origin: unknown) => {
+      room.approxDocBytes += update.byteLength;
       const encoder = encoding.createEncoder();
       encoding.writeVarUint(encoder, MESSAGE_SYNC);
       syncProtocol.writeUpdate(encoder, update);
@@ -94,6 +97,7 @@ export class RoomService implements OnModuleDestroy {
       doc,
       awareness,
       conns,
+      approxDocBytes,
       unbindPersistence,
       unbindBroadcast: () => {
         doc.off('update', docUpdateHandler);
@@ -106,6 +110,18 @@ export class RoomService implements OnModuleDestroy {
 
   get(code: string): RoomState | undefined {
     return this.rooms.get(code);
+  }
+
+  roomCount(): number {
+    return this.rooms.size;
+  }
+
+  connectionCount(): number {
+    let total = 0;
+    for (const room of this.rooms.values()) {
+      total += room.conns.size;
+    }
+    return total;
   }
 
   async releaseIfEmpty(code: string): Promise<void> {
@@ -121,6 +137,12 @@ export class RoomService implements OnModuleDestroy {
         `Failed to snapshot room ${code} on close`,
         err instanceof Error ? err.stack : String(err),
       );
+    }
+
+    // A client may have joined (or another release finished) while the
+    // snapshot was being written; tearing down then would orphan that client.
+    if (room.conns.size > 0 || this.rooms.get(code) !== room) {
+      return;
     }
 
     room.unbindBroadcast();

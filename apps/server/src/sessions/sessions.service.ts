@@ -4,6 +4,7 @@ import {
   NotFoundException,
   forwardRef,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { RoomService } from '../collaboration/room.service';
 import { PrismaService } from '../persistence/prisma.service';
 import type { CreateSessionDto } from './dto/create-session.dto';
@@ -49,12 +50,21 @@ export class SessionsService {
   }
 
   async remove(code: string): Promise<void> {
-    this.rooms.dispose(code);
     try {
+      // Delete first so a reconnect racing this call fails `assertExists`
+      // instead of reloading a room for a session that is going away.
       await this.prisma.session.delete({ where: { code } });
-    } catch {
-      throw new NotFoundException(`Session ${code} not found`);
+    } catch (err) {
+      if (
+        err instanceof Prisma.PrismaClientKnownRequestError &&
+        err.code === 'P2025'
+      ) {
+        this.rooms.dispose(code);
+        throw new NotFoundException(`Session ${code} not found`);
+      }
+      throw err;
     }
+    this.rooms.dispose(code);
   }
 
   private toDto(session: {

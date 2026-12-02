@@ -1,59 +1,59 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
-import LobbyView from '@/views/LobbyView.vue'
-import SessionView from '@/views/SessionView.vue'
-import { fetchSession } from '@/lib/session'
+import { clearRuntimeError, runtimeError } from '@/lib/runtime-error'
 
-const code = ref<string | null>(null)
-const title = ref<string | null>(null)
-const bootError = ref('')
-
-onMounted(async () => {
-  const boot = new URL(location.href).searchParams.get('code')
-  if (!boot) return
-  try {
-    const session = await fetchSession(boot.trim().toUpperCase())
-    code.value = session.code
-    title.value = session.title
-  } catch {
-    bootError.value = 'Could not open that session code.'
-  }
-})
-
-function onJoined(payload: { code: string; title: string | null }) {
-  code.value = payload.code
-  title.value = payload.title
-  bootError.value = ''
-  const url = new URL(location.href)
-  url.searchParams.set('code', payload.code)
-  history.replaceState(null, '', url)
-}
-
-function onLeave() {
-  code.value = null
-  title.value = null
-  const url = new URL(location.href)
-  url.searchParams.delete('code')
-  history.replaceState(null, '', url)
+function reload() {
+  location.reload()
 }
 </script>
 
 <template>
-  <div class="app-shell">
-    <p v-if="bootError" class="boot-error">{{ bootError }}</p>
-    <LobbyView v-if="!code" @joined="onJoined" />
-    <SessionView
-      v-else
-      :code="code"
-      :title="title"
-      @leave="onLeave"
-    />
+  <div v-if="runtimeError" class="runtime-banner" role="alert">
+    <span class="runtime-message">Something went wrong: {{ runtimeError }}</span>
+    <span class="runtime-actions">
+      <button type="button" class="runtime-btn" @click="reload">Reload</button>
+      <button type="button" class="runtime-btn" @click="clearRuntimeError">Dismiss</button>
+    </span>
   </div>
+  <RouterView />
 </template>
 
 <style scoped>
-.boot-error {
-  color: var(--bad);
-  margin: 0 0 12px;
+.runtime-banner {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  background: color-mix(in srgb, var(--bad) 18%, var(--bg));
+  border-bottom: 1px solid var(--bad);
+  color: var(--ink);
+  font-size: 0.875rem;
+}
+
+.runtime-message {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.runtime-actions {
+  display: flex;
+  flex: none;
+  gap: 8px;
+}
+
+.runtime-btn {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 0.8rem;
+  font-weight: 600;
 }
 </style>

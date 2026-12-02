@@ -7,6 +7,11 @@ export type RoomState = {
   doc: Y.Doc;
   awareness: Awareness;
   conns: Map<WebSocket, Set<number>>;
+  /**
+   * Encoded state size at load plus every update since; an upper bound on the
+   * real size (deletes are not subtracted), refreshed when a limit is hit.
+   */
+  approxDocBytes: number;
   unbindPersistence: () => void;
   unbindBroadcast: () => void;
 };

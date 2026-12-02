@@ -1,0 +1,175 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+      - main
+      - "cursor/**"
+  pull_request:
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Upload web build
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: apps/web/dist
+          retention-days: 1
+
+  server:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/server
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/server/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      - name: Lint
+        run: npm run lint:check
+
+      - name: Build
+        run: npm run build
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Deploy migrations for E2E
+        env:
+          DATABASE_URL: "file:/tmp/ci-e2e.db"
+        run: npx prisma migrate deploy
+
+      - name: Run E2E tests
+        env:
+          DATABASE_URL: "file:/tmp/ci-e2e.db"
+        run: npm run test:e2e
+
+  prod-smoke:
+    runs-on: ubuntu-latest
+    needs:
+      - web
+      - server
+    defaults:
+      run:
+        working-directory: apps/server
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/server/package-lock.json
+
+      - name: Download web build
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: apps/web/dist
+
+      - name: Install server dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      - name: Build server
+        run: npm run build
+
+      - name: Run single-process production smoke test
+        run: |
+          set -euo pipefail
+          DB_PATH="/tmp/ci-prod-smoke.db"
+          rm -f "${DB_PATH}" "${DB_PATH}-wal" "${DB_PATH}-shm"
+          export DATABASE_URL="file:${DB_PATH}"
+          export PORT=3099
+          export STATIC_DIR="../web/dist"
+          export CORS_ORIGIN="*"
+
+          npx prisma migrate deploy
+
+          node dist/main.js > /tmp/ci-prod-smoke.log 2>&1 &
+          SERVER_PID=$!
+
+          cleanup() {
+            if kill -0 "$SERVER_PID" 2>/dev/null; then
+              kill -TERM "$SERVER_PID" || true
+              wait "$SERVER_PID" || true
+            fi
+          }
+          trap cleanup EXIT
+
+          for i in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:3099/health" > /dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          curl -fsS "http://127.0.0.1:3099/health" | grep -q '"status":"ok"'
+          curl -fsS "http://127.0.0.1:3099/" | grep -qi '<!doctype html>'
+          curl -fsS "http://127.0.0.1:3099/s/TEST00/show" | grep -qi '<!doctype html>'
+
+          ASSET_PATH=""
+          for f in ../web/dist/assets/*.js; do
+            ASSET_PATH=$(basename "$f")
+            break
+          done
+          test -n "$ASSET_PATH"
+          curl -fsSI "http://127.0.0.1:3099/assets/${ASSET_PATH}" | grep -qi 'immutable'
+
+          MISSING_CODE=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:3099/assets/does-not-exist.js")
+          test "$MISSING_CODE" -eq 404
+
+          SMOKE_BASE="http://127.0.0.1:3099" SMOKE_WS="ws://127.0.0.1:3099/yjs" npm run smoke
+
+          kill -TERM "$SERVER_PID"
+          set +e
+          wait "$SERVER_PID"
+          EXIT_CODE=$?
+          set -e
+          trap - EXIT
+          test "$EXIT_CODE" -eq 0 -o "$EXIT_CODE" -eq 143

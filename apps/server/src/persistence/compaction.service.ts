@@ -2,6 +2,10 @@ import { Injectable, Logger } from '@nestjs/common';
 import * as Y from 'yjs';
 import { PrismaService } from './prisma.service';
 
+/**
+ * Not safe to call concurrently with update inserts for the same session:
+ * callers must go through `YdocStoreService`'s per-session write queue.
+ */
 @Injectable()
 export class CompactionService {
   private readonly logger = new Logger(CompactionService.name);
@@ -37,7 +41,11 @@ export class CompactionService {
   }
 
   async compactFromDoc(code: string, doc: Y.Doc): Promise<void> {
-    const state = Y.encodeStateAsUpdate(doc);
+    await this.saveState(code, Y.encodeStateAsUpdate(doc));
+  }
+
+  /** Replaces the snapshot with `state` and drops the updates it subsumes. */
+  async saveState(code: string, state: Uint8Array): Promise<void> {
     await this.prisma.$transaction([
       this.prisma.ySnapshot.upsert({
         where: { code },
