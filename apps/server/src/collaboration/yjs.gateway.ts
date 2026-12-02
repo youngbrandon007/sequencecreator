@@ -125,8 +125,10 @@ export class YjsGateway implements OnModuleInit, OnModuleDestroy {
         return;
       }
 
+      let roomCode: string;
       try {
-        await this.sessions.assertExists(code);
+        // Token may be the edit code or the view (display) code.
+        roomCode = await this.sessions.resolveRoomCode(code);
       } catch {
         this.reject(socket, 404, 'Not Found');
         return;
@@ -134,7 +136,7 @@ export class YjsGateway implements OnModuleInit, OnModuleDestroy {
 
       // Load the room BEFORE finishing the WS handshake so the client's
       // immediate sync step-1 is not dropped (no handler yet).
-      const room = await this.rooms.getOrLoad(code);
+      const room = await this.rooms.getOrLoad(roomCode);
 
       if (!this.wss) {
         this.reject(socket, 503, 'Service Unavailable');
@@ -149,7 +151,7 @@ export class YjsGateway implements OnModuleInit, OnModuleDestroy {
       this.wss.handleUpgrade(request, socket, head, (ws: WebSocket) => {
         this.connections.attach(ws, room);
         this.logger.debug(
-          `Client connected to ${code} (${room.conns.size} total)`,
+          `Client connected to ${roomCode} via ${code} (${room.conns.size} total)`,
         );
       });
     } catch (err) {

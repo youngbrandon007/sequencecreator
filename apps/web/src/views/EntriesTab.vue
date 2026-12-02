@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import EventInput from '@/components/EventInput.vue'
 import PeopleInput from '@/components/PeopleInput.vue'
+import SortSelect from '@/components/SortSelect.vue'
 import AppButton from '@/components/ui/AppButton.vue'
 import { randomId } from '@/lib/ids'
 import { uniqueNames } from '@/lib/people'
@@ -25,6 +26,12 @@ import {
   type EntrySnapshot,
   type LiveSession,
 } from '@/lib/session'
+import {
+  compareLocale,
+  compareNumber,
+  readSortPref,
+  writeSortPref,
+} from '@/lib/sort-pref'
 import { useDeepTick } from '@/lib/yjs'
 
 const props = defineProps<{ session: LiveSession }>()
@@ -55,13 +62,35 @@ type Mode = 'list' | 'byEvent'
 
 function readSavedMode(): Mode {
   try {
-    return localStorage.getItem('entriesMode') === 'byEvent' ? 'byEvent' : 'list'
+    return localStorage.getItem('entriesMode') === 'list' ? 'list' : 'byEvent'
   } catch {
-    return 'list'
+    return 'byEvent'
   }
 }
 
+const ENTRY_SORT = [
+  'added',
+  'event-asc',
+  'people-asc',
+  'people-count-desc',
+  'title-asc',
+] as const
+type EntrySort = (typeof ENTRY_SORT)[number]
+
 const mode = ref<Mode>(readSavedMode())
+const draftEvent = ref('')
+const draftPeople = ref<string[]>([])
+const sortMode = ref<EntrySort>(readSortPref('entriesSort', 'added', ENTRY_SORT))
+
+watch(sortMode, (value) => writeSortPref('entriesSort', value))
+
+const sortOptions = [
+  { value: 'added', label: 'Added order' },
+  { value: 'event-asc', label: 'Event A–Z' },
+  { value: 'people-asc', label: 'People A–Z' },
+  { value: 'people-count-desc', label: 'Most people' },
+  { value: 'title-asc', label: 'Title A–Z' },
+]
 
 const tick = useDeepTick(
   props.session.entries,
@@ -69,23 +98,58 @@ const tick = useDeepTick(
   props.session.people,
 )
 
-const entries = computed(() => {
-  void tick.value
-  return props.session.entries.toArray().map((m) => readEntry(m))
-})
-
 const events = computed(() => {
   void tick.value
   return eventLookup(props.session.events)
 })
 
+function eventNameOf(entry: EntrySnapshot): string {
+  return events.value.name(entry) || entry.event.trim() || 'Untitled event'
+}
+
+function peopleKey(entry: EntrySnapshot): string {
+  return entry.people.join(', ')
+}
+
+function compareEntries(a: EntrySnapshot, b: EntrySnapshot): number {
+  switch (sortMode.value) {
+    case 'event-asc':
+      return compareLocale(eventNameOf(a), eventNameOf(b)) || compareLocale(peopleKey(a), peopleKey(b))
+    case 'people-asc':
+      return compareLocale(peopleKey(a), peopleKey(b)) || compareLocale(eventNameOf(a), eventNameOf(b))
+    case 'people-count-desc':
+      return (
+        compareNumber(b.people.length, a.people.length) ||
+        compareLocale(peopleKey(a), peopleKey(b))
+      )
+    case 'title-asc': {
+      const ta = a.name.trim()
+      const tb = b.name.trim()
+      if (!ta && tb) return 1
+      if (ta && !tb) return -1
+      return compareLocale(ta, tb) || compareLocale(eventNameOf(a), eventNameOf(b))
+    }
+    default:
+      return 0
+  }
+}
+
+const entries = computed(() => {
+  void tick.value
+  const list = props.session.entries.toArray().map((m) => readEntry(m))
+  if (sortMode.value === 'added') return list
+  return [...list].sort(compareEntries)
+})
+
 const eventOptions = computed(() => {
   void tick.value
-  return props.session.events
+  const fromSession = props.session.events
     .toArray()
     .map((m) => readEvent(m).name)
     .filter(Boolean)
-    .sort((a, b) => a.localeCompare(b))
+  return uniqueNames([...DEFAULT_EVENT_TYPES, ...fromSession]).sort((a, b) =>
+    a.localeCompare(b),
+  )
 })
 
 const roster = computed(() => {
@@ -118,7 +182,14 @@ const eventSections = computed<Section[]>(() => {
     }
     section.entries.push(entry)
   }
-  return [...sections.values()]
+  const list = [...sections.values()]
+  if (sortMode.value !== 'added') {
+    list.sort((a, b) => compareLocale(a.event, b.event))
+    for (const section of list) {
+      section.entries = [...section.entries].sort(compareEntries)
+    }
+  }
+  return list
 })
 
 function setMode(next: Mode) {
@@ -130,17 +201,30 @@ function setMode(next: Mode) {
   }
 }
 
-function addEntry(eventName = '') {
+function addEntry(eventName = '', people: string[] = []) {
   props.session.doc.transact(() => {
     const event = getOrCreateEvent(props.session, eventName)
+    const names = people.map((name) => getOrCreatePerson(props.session, name))
     props.session.entries.push([
-      createEntryMap({ event: event?.name ?? '', eventId: event?.id ?? '' }),
+      createEntryMap({
+        event: event?.name ?? '',
+        eventId: event?.id ?? '',
+        people: uniqueNames(names),
+      }),
     ])
   })
 }
 
-function updateField(id: string, field: 'name' | 'percentage', value: string) {
-  findMapById(props.session.entries, id)?.set(field, value)
+function submitDraft() {
+  const eventName = draftEvent.value.trim()
+  const people = draftPeople.value
+  if (!eventName && people.length === 0) return
+  addEntry(eventName || 'New event', people)
+  draftPeople.value = []
+}
+
+function updateName(id: string, value: string) {
+  findMapById(props.session.entries, id)?.set('name', value)
 }
 
 function updateEvent(id: string, value: string) {
@@ -156,17 +240,17 @@ function updatePeople(id: string, people: string[]) {
   })
 }
 
-function renameSection(section: Section, input: HTMLInputElement) {
-  const next = input.value.trim()
-  if (!next) {
-    input.value = section.event
-    return
-  }
-  if (next === section.event) return
+function renameSection(section: Section, nextName: string) {
+  const next = nextName.trim()
+  if (!next || nameKey(next) === nameKey(section.event)) return
   if (section.eventId) {
     renameEvent(props.session, section.eventId, next)
   } else {
-    setEntriesEvent(props.session, section.entries.map((e) => e.id), next)
+    setEntriesEvent(
+      props.session,
+      section.entries.map((e) => e.id),
+      next,
+    )
   }
 }
 
@@ -192,15 +276,54 @@ function loadSampleShow() {
 
 <template>
   <div class="stack">
+    <div class="bar">
+      <div class="switch" role="group" aria-label="Entry layout">
+        <button
+          type="button"
+          class="switch-btn"
+          :class="{ on: mode === 'byEvent' }"
+          @click="setMode('byEvent')"
+        >
+          By event
+        </button>
+        <button
+          type="button"
+          class="switch-btn"
+          :class="{ on: mode === 'list' }"
+          @click="setMode('list')"
+        >
+          Flat list
+        </button>
+      </div>
+      <SortSelect v-model="sortMode" :options="sortOptions" />
+      <p class="muted blurb">
+        Use commas between people. <kbd>Tab</kbd> autofills a matching name.
+      </p>
+    </div>
+
+    <form class="add-row" @submit.prevent="submitDraft">
+      <EventInput
+        v-model="draftEvent"
+        :options="eventOptions"
+        placeholder="Event"
+      />
+      <PeopleInput
+        v-model="draftPeople"
+        compact
+        :roster="roster"
+        placeholder="People"
+      />
+      <AppButton type="submit">Add</AppButton>
+    </form>
+
     <div v-if="isEmpty" class="empty-state">
       <div class="empty-content">
         <div class="empty-icon">🎪</div>
         <h2 class="empty-title">No entries yet</h2>
         <p class="empty-desc">
-          Add your acts, or load a sample show to try it out.
+          Pick an event and people above, or load a sample show.
         </p>
         <div class="empty-actions">
-          <AppButton @click="addEntry()">Add entry</AppButton>
           <AppButton variant="secondary" @click="loadSampleShow">
             Load sample
           </AppButton>
@@ -208,140 +331,116 @@ function loadSampleShow() {
       </div>
     </div>
 
-    <template v-else>
-      <div class="row bar">
-        <p class="muted blurb">
-          Enter acts and people. Use commas (or ; / new lines) between people.
-          Press <kbd>Tab</kbd> to autofill a matching name.
-        </p>
-        <div class="switch" role="group" aria-label="Entry layout">
-          <button
-            type="button"
-            class="switch-btn"
-            :class="{ on: mode === 'list' }"
-            @click="setMode('list')"
-          >
-            Flat list
-          </button>
-          <button
-            type="button"
-            class="switch-btn"
-            :class="{ on: mode === 'byEvent' }"
-            @click="setMode('byEvent')"
-          >
-            By event
-          </button>
+    <div v-else-if="mode === 'list'" class="list-mode">
+      <div class="table">
+        <div class="thead">
+          <span>Event</span>
+          <span>People</span>
+          <span class="title-col">Title</span>
+          <span class="thr-actions" />
         </div>
-      </div>
-
-      <div v-if="mode === 'list'">
-        <div class="table">
-          <div class="thead hide-sm">
-            <span>Name</span>
-            <span>Event</span>
-            <span>People</span>
-            <span>Lock %</span>
-            <span />
-          </div>
-          <div
-            v-for="entry in entries"
-            :key="entry.id"
-            class="trow"
-          >
-            <label class="mobile-label">Name</label>
-            <input
-              class="field"
-              :value="entry.name"
-              placeholder="optional title"
-              @input="updateField(entry.id, 'name', ($event.target as HTMLInputElement).value)"
-            />
-            <label class="mobile-label">Event</label>
-            <EventInput
-              :model-value="events.name(entry)"
-              :options="eventOptions"
-              placeholder="event type"
-              @update:model-value="updateEvent(entry.id, $event)"
-            />
-            <label class="mobile-label">People</label>
-            <PeopleInput
-              :model-value="entry.people"
-              :roster="roster"
-              @update:model-value="updatePeople(entry.id, $event)"
-            />
-            <label class="mobile-label">Lock %</label>
-            <input
-              class="field"
-              :value="entry.percentage"
-              placeholder="%"
-              @input="updateField(entry.id, 'percentage', ($event.target as HTMLInputElement).value)"
-            />
-            <button
-              class="btn btn-ghost danger"
-              type="button"
-              @click="removeEntry(session, entry.id)"
-            >
-              Remove
-            </button>
-          </div>
-        </div>
-        <div class="row actions">
-          <AppButton @click="addEntry()">Add entry</AppButton>
-        </div>
-      </div>
-
-      <div v-else class="stack">
         <div
-          v-for="section in eventSections"
-          :key="section.key"
-          class="panel section"
+          v-for="entry in entries"
+          :key="entry.id"
+          class="trow"
         >
-          <div class="section-head">
-            <label class="label">Event section</label>
-            <input
-              class="field event-title"
-              :value="section.event"
-              placeholder="Untitled event"
-              enterkeyhint="done"
-              @change="renameSection(section, $event.target as HTMLInputElement)"
-              @keydown.enter="($event.target as HTMLInputElement).blur()"
-            />
-          </div>
+          <EventInput
+            :model-value="events.name(entry)"
+            :options="eventOptions"
+            placeholder="Event"
+            @update:model-value="updateEvent(entry.id, $event)"
+          />
+          <PeopleInput
+            compact
+            :model-value="entry.people"
+            :roster="roster"
+            @update:model-value="updatePeople(entry.id, $event)"
+          />
+          <input
+            class="field title-col"
+            :value="entry.name"
+            placeholder="optional title"
+            @input="updateName(entry.id, ($event.target as HTMLInputElement).value)"
+          />
+          <button
+            class="btn btn-ghost danger remove"
+            type="button"
+            aria-label="Remove entry"
+            @click="removeEntry(session, entry.id)"
+          >
+            <span class="remove-x" aria-hidden="true">×</span>
+            <span class="remove-label">Remove</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div v-else class="by-event">
+      <section
+        v-for="section in eventSections"
+        :key="section.key"
+        class="section"
+      >
+        <header class="section-head">
+          <EventInput
+            class="section-event"
+            variant="heading"
+            :model-value="section.event"
+            :options="eventOptions"
+            placeholder="Untitled event"
+            @update:model-value="renameSection(section, $event)"
+          />
+          <span class="section-count">
+            {{ section.entries.length }}
+            {{ section.entries.length === 1 ? 'act' : 'acts' }}
+          </span>
+        </header>
+
+        <div class="acts">
           <div
             v-for="entry in section.entries"
             :key="entry.id"
             class="act"
           >
-            <input
-              class="field"
-              :value="entry.name"
-              placeholder="optional title"
-              @input="updateField(entry.id, 'name', ($event.target as HTMLInputElement).value)"
-            />
             <PeopleInput
+              compact
               :model-value="entry.people"
               :roster="roster"
               @update:model-value="updatePeople(entry.id, $event)"
             />
+            <input
+              class="field title-col"
+              :value="entry.name"
+              placeholder="optional title"
+              @input="updateName(entry.id, ($event.target as HTMLInputElement).value)"
+            />
             <button
-              class="btn btn-ghost danger"
+              class="btn btn-ghost danger remove"
               type="button"
+              aria-label="Remove act"
               @click="removeEntry(session, entry.id)"
             >
-              Remove
+              <span class="remove-x" aria-hidden="true">×</span>
+              <span class="remove-label">Remove</span>
             </button>
           </div>
-          <AppButton variant="secondary" @click="addEntry(section.event)">
-            Add act in section
-          </AppButton>
         </div>
-        <AppButton @click="addEntry('New event')">Add event section</AppButton>
-      </div>
-    </template>
+
+        <button
+          class="add-in-section"
+          type="button"
+          @click="addEntry(section.event)"
+        >
+          + Add act
+        </button>
+      </section>
+
+      <AppButton @click="addEntry('New event')">Add event</AppButton>
+    </div>
   </div>
 </template>
 
 <style scoped>
-/* Empty state styles */
 .empty-state {
   display: flex;
   justify-content: center;
@@ -375,10 +474,23 @@ function loadSampleShow() {
   flex-wrap: wrap;
 }
 
-.bar {
-  justify-content: space-between;
-  align-items: flex-start;
+.add-row {
+  display: grid;
+  grid-template-columns: minmax(6rem, 0.9fr) minmax(0, 1.4fr) auto;
   gap: 6px;
+  align-items: start;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
 }
 .blurb {
   margin: 0;
@@ -404,99 +516,207 @@ kbd {
   border: 0;
   background: transparent;
   color: var(--muted);
-  padding: 6px 10px;
-  min-height: 32px;
+  padding: 6px 12px;
+  min-height: 36px;
   font-size: 0.8rem;
+  font-weight: 600;
 }
 .switch-btn.on {
   background: color-mix(in srgb, var(--accent) 22%, transparent);
   color: var(--ink);
 }
+
 .table {
-  display: grid;
-  gap: 1px;
-  background: var(--line);
+  display: flex;
+  flex-direction: column;
   border: 1px solid var(--line);
   border-radius: var(--radius);
+  overflow: hidden;
 }
 .thead,
 .trow {
   display: grid;
+  grid-template-columns: minmax(5.5rem, 0.85fr) minmax(0, 1.4fr) auto;
   gap: 6px;
+  align-items: start;
+  padding: 6px 8px;
   background: var(--bg);
 }
-.trow {
-  padding: 6px 8px;
-}
-.trow:last-child {
-  border-bottom-left-radius: var(--radius);
-  border-bottom-right-radius: var(--radius);
-}
-@media (min-width: 900px) {
-  .thead,
-  .trow {
-    grid-template-columns: 1.1fr 1fr 1.4fr 0.55fr auto;
-    align-items: start;
-  }
-  .mobile-label {
-    display: none;
-  }
-}
-@media (max-width: 899px) {
-  .hide-sm {
-    display: none;
-  }
-  .trow {
-    padding: 8px;
-  }
-  .thead + .trow {
-    border-top-left-radius: var(--radius);
-    border-top-right-radius: var(--radius);
-  }
-  .mobile-label {
-    font-size: 0.7rem;
-    color: var(--muted);
-    margin-bottom: 2px;
-  }
-}
 .thead {
-  border-radius: var(--radius) var(--radius) 0 0;
   color: var(--muted);
   font-size: 0.7rem;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  padding: 6px 8px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.02);
 }
-.actions {
-  margin-top: 8px;
+.trow + .trow {
+  border-top: 1px solid var(--line);
 }
+.thr-actions {
+  width: 2.5rem;
+}
+.title-col {
+  display: none;
+}
+
+.remove {
+  flex-shrink: 0;
+  width: 2.5rem;
+  min-width: 2.5rem;
+  min-height: var(--touch);
+  padding: 0;
+  justify-self: end;
+}
+.remove-x {
+  font-size: 1.35rem;
+  line-height: 1;
+  font-weight: 500;
+}
+.remove-label {
+  display: none;
+}
+
+.by-event {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
 .section {
-  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.02);
 }
+
 .section-head {
-  margin-bottom: 8px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px 8px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
-.event-title {
+
+.section-event {
+  flex: 1;
+  min-width: 0;
+}
+
+.section-count {
+  flex-shrink: 0;
+  font-size: 0.75rem;
   font-weight: 600;
-  padding: 6px 8px;
-  font-size: 0.9rem;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
 }
+
+.acts {
+  display: flex;
+  flex-direction: column;
+}
+
 .act {
   display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   gap: 6px;
-  padding: 6px 0;
-  border-bottom: 1px solid var(--line);
+  align-items: start;
+  padding: 6px 8px 6px 12px;
 }
-.act:last-child {
-  border-bottom: 0;
+.act + .act {
+  border-top: 1px solid var(--line);
 }
-@media (min-width: 700px) {
-  .act {
-    grid-template-columns: 1fr 1.4fr auto;
-    align-items: center;
-  }
+
+.add-in-section {
+  display: block;
+  width: 100%;
+  margin: 0;
+  padding: 10px 12px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-weight: 600;
+  text-align: left;
 }
+.add-in-section:hover {
+  color: var(--ink);
+  background: rgba(255, 255, 255, 0.03);
+}
+
 .danger {
   color: var(--bad);
+}
+
+@media (max-width: 699px) {
+  .blurb {
+    display: none;
+  }
+  .bar {
+    justify-content: stretch;
+  }
+  .switch {
+    width: 100%;
+  }
+  .switch-btn {
+    flex: 1;
+  }
+  .add-row {
+    grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.2fr) auto;
+    padding: 6px;
+  }
+  .thead {
+    display: none;
+  }
+  .trow,
+  .act {
+    padding-top: 4px;
+    padding-bottom: 4px;
+  }
+}
+
+@media (min-width: 700px) {
+  .act {
+    grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) auto;
+  }
+  .act .title-col {
+    display: block;
+  }
+  .act .remove {
+    width: auto;
+    min-width: 0;
+    padding: 0 8px;
+  }
+  .act .remove-x {
+    display: none;
+  }
+  .act .remove-label {
+    display: inline;
+  }
+}
+
+@media (min-width: 900px) {
+  .thead,
+  .trow {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) minmax(0, 1.1fr) auto;
+  }
+  .thead .title-col,
+  .trow .title-col {
+    display: block;
+  }
+  .trow .remove {
+    width: auto;
+    min-width: 0;
+    padding: 0 8px;
+  }
+  .trow .remove-x {
+    display: none;
+  }
+  .trow .remove-label {
+    display: inline;
+  }
 }
 </style>

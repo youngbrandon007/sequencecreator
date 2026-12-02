@@ -22,13 +22,50 @@ describe('SessionsController (e2e)', () => {
     const session = created.body as SessionResponseDto;
 
     expect(session.code).toMatch(/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$/);
+    expect(session.viewCode).toMatch(/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{6}$/);
+    expect(session.viewCode).not.toBe(session.code);
     expect(session.title).toBe('Test show');
 
     await request(app.getHttpServer())
       .get(`/api/sessions/${session.code}`)
       .expect(200)
       .expect((res) => {
-        expect((res.body as SessionResponseDto).code).toBe(session.code);
+        const body = res.body as SessionResponseDto;
+        expect(body.code).toBe(session.code);
+        expect(body.viewCode).toBe(session.viewCode);
+      });
+
+    await request(app.getHttpServer())
+      .get(`/api/view/${session.viewCode}`)
+      .expect(200)
+      .expect((res) => {
+        expect(res.body).toEqual(
+          expect.objectContaining({
+            viewCode: session.viewCode,
+            title: 'Test show',
+          }),
+        );
+        expect(res.body).not.toHaveProperty('code');
+      });
+
+    await request(app.getHttpServer())
+      .get(`/api/sessions/${session.viewCode}`)
+      .expect(404);
+
+    await request(app.getHttpServer())
+      .patch(`/api/sessions/${session.code}`)
+      .send({ title: 'Renamed workspace' })
+      .expect(200)
+      .expect((res) => {
+        expect((res.body as SessionResponseDto).title).toBe('Renamed workspace');
+      });
+
+    await request(app.getHttpServer())
+      .patch(`/api/sessions/${session.code}`)
+      .send({ title: '   ' })
+      .expect(200)
+      .expect((res) => {
+        expect((res.body as SessionResponseDto).title).toBeNull();
       });
 
     await request(app.getHttpServer())

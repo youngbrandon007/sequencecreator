@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
+import SortSelect from '@/components/SortSelect.vue'
 import AppButton from '@/components/ui/AppButton.vue'
 import {
   getOrCreatePerson,
@@ -11,8 +12,18 @@ import {
   type LiveSession,
   type PersonSnapshot,
 } from '@/lib/session'
+import {
+  compareLocale,
+  compareNumber,
+  readSortPref,
+  writeSortPref,
+} from '@/lib/sort-pref'
 import { useDeepTick } from '@/lib/yjs'
 import { plural, vFocus } from '@/lib/ui'
+
+const PEOPLE_SORT = ['name-asc', 'name-desc', 'used-desc', 'used-asc', 'unused-first'] as const
+type PeopleSort = (typeof PEOPLE_SORT)[number]
+
 const props = defineProps<{ session: LiveSession }>()
 
 const tick = useDeepTick(props.session.people, props.session.entries)
@@ -20,14 +31,17 @@ const newPersonName = ref('')
 const editingId = ref<string | null>(null)
 const editingName = ref('')
 const editingOriginal = ref('')
+const sortMode = ref<PeopleSort>(readSortPref('peopleSort', 'name-asc', PEOPLE_SORT))
 
-const sortedPeople = computed(() => {
-  void tick.value
-  return props.session.people
-    .toArray()
-    .map((m) => readPerson(m))
-    .sort((a, b) => a.name.localeCompare(b.name))
-})
+watch(sortMode, (value) => writeSortPref('peopleSort', value))
+
+const sortOptions = [
+  { value: 'name-asc', label: 'Name A–Z' },
+  { value: 'name-desc', label: 'Name Z–A' },
+  { value: 'used-desc', label: 'Most used' },
+  { value: 'used-asc', label: 'Least used' },
+  { value: 'unused-first', label: 'Unused first' },
+]
 
 const usage = computed(() => {
   void tick.value
@@ -37,6 +51,28 @@ const usage = computed(() => {
 function usageOf(person: PersonSnapshot): number {
   return usage.value.get(nameKey(person.name)) ?? 0
 }
+
+const sortedPeople = computed(() => {
+  void tick.value
+  const list = props.session.people.toArray().map((m) => readPerson(m))
+  const mode = sortMode.value
+  return list.sort((a, b) => {
+    const ua = usageOf(a)
+    const ub = usageOf(b)
+    switch (mode) {
+      case 'name-desc':
+        return compareLocale(b.name, a.name)
+      case 'used-desc':
+        return compareNumber(ub, ua) || compareLocale(a.name, b.name)
+      case 'used-asc':
+        return compareNumber(ua, ub) || compareLocale(a.name, b.name)
+      case 'unused-first':
+        return compareNumber(Number(ua > 0), Number(ub > 0)) || compareLocale(a.name, b.name)
+      default:
+        return compareLocale(a.name, b.name)
+    }
+  })
+})
 
 function addPerson() {
   getOrCreatePerson(props.session, newPersonName.value)
@@ -97,9 +133,12 @@ function onEditKeydown(event: KeyboardEvent) {
 
 <template>
   <div class="stack">
-    <p class="muted blurb">
-      Master list of people. Names auto-suggest in entries.
-    </p>
+    <div class="toolbar">
+      <p class="muted blurb">
+        Master list of people. Names auto-suggest in entries.
+      </p>
+      <SortSelect v-model="sortMode" :options="sortOptions" />
+    </div>
     <div class="add-form">
       <input
         v-model="newPersonName"
@@ -181,6 +220,14 @@ function onEditKeydown(event: KeyboardEvent) {
 </template>
 
 <style scoped>
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
 .blurb {
   margin: 0;
   line-height: 1.35;

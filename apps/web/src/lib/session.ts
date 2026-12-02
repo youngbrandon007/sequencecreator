@@ -5,6 +5,15 @@ import { splitPeople, uniqueNames } from './people'
 
 export type SessionInfo = {
   code: string
+  viewCode: string
+  title: string | null
+  createdAt: string
+  lastActiveAt: string
+}
+
+/** Stage-display lookup — never includes the edit join code. */
+export type ViewSessionInfo = {
+  viewCode: string
   title: string | null
   createdAt: string
   lastActiveAt: string
@@ -112,10 +121,56 @@ export async function createSession(title?: string): Promise<SessionInfo> {
   return res.json()
 }
 
-export async function fetchSession(code: string): Promise<SessionInfo> {
+async function fetchSessionResource<T>(
+  path: string,
+  notFoundMessage: string,
+  invalidMessage: string,
+): Promise<T> {
   let res: Response
   try {
-    res = await fetchWithTimeout(`${apiBase()}/api/sessions/${encodeURIComponent(code)}`)
+    res = await fetchWithTimeout(`${apiBase()}${path}`)
+  } catch {
+    throw new SessionFetchError(
+      'Could not reach the server. Check your connection and try again.',
+      'network',
+    )
+  }
+  if (res.status === 404) {
+    throw new SessionFetchError(notFoundMessage, 'not-found', 404)
+  }
+  if (res.status === 400) {
+    const message = (await readErrorMessage(res)) || invalidMessage
+    throw new SessionFetchError(message, 'invalid', 400)
+  }
+  if (!res.ok) {
+    const message =
+      res.status === 429
+        ? 'Too many requests. Wait a moment and try again.'
+        : 'Could not reach the server. Check your connection and try again.'
+    throw new SessionFetchError(message, 'server', res.status)
+  }
+  return res.json() as Promise<T>
+}
+
+export async function fetchSession(code: string): Promise<SessionInfo> {
+  return fetchSessionResource<SessionInfo>(
+    `/api/sessions/${encodeURIComponent(code)}`,
+    `Session ${code} not found.`,
+    `Invalid session code "${code}".`,
+  )
+}
+
+export async function updateSessionTitle(
+  code: string,
+  title: string | null,
+): Promise<SessionInfo> {
+  let res: Response
+  try {
+    res = await fetchWithTimeout(`${apiBase()}/api/sessions/${encodeURIComponent(code)}`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: title ?? '' }),
+    })
   } catch {
     throw new SessionFetchError(
       'Could not reach the server. Check your connection and try again.',
@@ -126,17 +181,25 @@ export async function fetchSession(code: string): Promise<SessionInfo> {
     throw new SessionFetchError(`Session ${code} not found.`, 'not-found', 404)
   }
   if (res.status === 400) {
-    const message = (await readErrorMessage(res)) || `Invalid session code "${code}".`
+    const message = (await readErrorMessage(res)) || 'Invalid workspace name.'
     throw new SessionFetchError(message, 'invalid', 400)
   }
   if (!res.ok) {
     const message =
       res.status === 429
         ? 'Too many requests. Wait a moment and try again.'
-        : 'Could not reach the server. Check your connection and try again.'
+        : 'Could not update the workspace name.'
     throw new SessionFetchError(message, 'server', res.status)
   }
   return res.json()
+}
+
+export async function fetchViewSession(viewCode: string): Promise<ViewSessionInfo> {
+  return fetchSessionResource<ViewSessionInfo>(
+    `/api/view/${encodeURIComponent(viewCode)}`,
+    `Display ${viewCode} not found.`,
+    `Invalid display code "${viewCode}".`,
+  )
 }
 
 export type PersonSnapshot = {

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import QRCode from 'qrcode'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
@@ -12,7 +13,7 @@ import { useDeepTick } from '@/lib/yjs'
 
 const props = defineProps<{
   session: LiveSession
-  code: string
+  viewCode: string
 }>()
 
 const tick = useDeepTick(
@@ -80,32 +81,85 @@ watch(livePosition, async () => {
 
 const router = useRouter()
 
-const displayUrl = computed(() => {
-  const { href } = router.resolve({ name: 'display', params: { code: props.code } })
+const showOrderUrl = computed(() => {
+  const { href } = router.resolve({ name: 'view', params: { code: props.viewCode } })
   return new URL(href, location.origin).toString()
 })
 
-const copied = ref(false)
+const showOrderShort = computed(() => {
+  try {
+    const url = new URL(showOrderUrl.value)
+    return `${url.host}${url.pathname}`
+  } catch {
+    return showOrderUrl.value
+  }
+})
 
-function openDisplay() {
-  window.open(displayUrl.value, '_blank')
+const displayUrl = computed(() => {
+  const { href } = router.resolve({ name: 'display', params: { code: props.viewCode } })
+  return new URL(href, location.origin).toString()
+})
+
+const qrDataUrl = ref('')
+const shareOpen = ref(false)
+const copiedShow = ref(false)
+const copiedDisplay = ref(false)
+
+watch(
+  showOrderUrl,
+  async (url) => {
+    try {
+      qrDataUrl.value = await QRCode.toDataURL(url, {
+        errorCorrectionLevel: 'M',
+        margin: 1,
+        width: 280,
+        color: { dark: '#111111', light: '#ffffff' },
+      })
+    } catch {
+      qrDataUrl.value = ''
+    }
+  },
+  { immediate: true },
+)
+
+watch(shareOpen, (open) => {
+  document.body.style.overflow = open ? 'hidden' : ''
+})
+
+function openShare() {
+  shareOpen.value = true
 }
 
-function copyDisplayLink() {
-  const url = displayUrl.value
-  const done = () => {
-    copied.value = true
-    setTimeout(() => (copied.value = false), 1500)
+function closeShare() {
+  shareOpen.value = false
+}
+
+function copyUrl(url: string, which: 'show' | 'display') {
+  const mark = () => {
+    if (which === 'show') {
+      copiedShow.value = true
+      setTimeout(() => (copiedShow.value = false), 1500)
+    } else {
+      copiedDisplay.value = true
+      setTimeout(() => (copiedDisplay.value = false), 1500)
+    }
   }
   const fallback = () => window.prompt('Copy this link:', url)
   if (!navigator.clipboard) {
     fallback()
     return
   }
-  navigator.clipboard.writeText(url).then(done, fallback)
+  navigator.clipboard.writeText(url).then(mark, fallback)
 }
 
 function onKeydown(event: KeyboardEvent) {
+  if (shareOpen.value) {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      closeShare()
+    }
+    return
+  }
   if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return
   const target = event.target as HTMLElement | null
   if (target?.closest('input, textarea, select, [contenteditable="true"]')) return
@@ -135,19 +189,64 @@ function onKeydown(event: KeyboardEvent) {
 }
 
 onMounted(() => window.addEventListener('keydown', onKeydown))
-onUnmounted(() => window.removeEventListener('keydown', onKeydown))
+onUnmounted(() => {
+  window.removeEventListener('keydown', onKeydown)
+  document.body.style.overflow = ''
+})
 </script>
 
 <template>
   <div class="live">
-    <div class="display-bar">
-      <span class="display-label">Stage display</span>
-      <button class="btn btn-secondary small" type="button" @click="openDisplay">Open</button>
-      <button class="btn btn-secondary small" type="button" @click="copyDisplayLink">
-        {{ copied ? 'Copied' : 'Copy link' }}
+    <div class="share-bar">
+      <button class="btn btn-secondary small share-btn" type="button" @click="openShare">
+        Share live show
       </button>
-      <span class="keys muted">← → or Space to step</span>
+      <span class="stage-label">Stage</span>
+      <a class="btn btn-secondary small" :href="displayUrl" target="_blank" rel="noopener">Open</a>
+      <button
+        class="btn btn-secondary small"
+        type="button"
+        @click="copyUrl(displayUrl, 'display')"
+      >
+        {{ copiedDisplay ? 'Copied' : 'Copy' }}
+      </button>
+      <span class="keys muted">← → or Space</span>
     </div>
+
+    <Teleport to="body">
+      <div
+        v-if="shareOpen"
+        class="share-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="share-sheet-title"
+      >
+        <button class="share-backdrop" type="button" aria-label="Close" @click="closeShare" />
+        <div class="share-panel">
+          <div class="share-panel-top">
+            <h2 id="share-sheet-title" class="share-panel-title">Show order</h2>
+            <button class="btn btn-ghost share-close" type="button" @click="closeShare">
+              Close
+            </button>
+          </div>
+          <p class="share-panel-hint muted">Scan or share this short link for the full lineup.</p>
+          <div class="share-qr">
+            <img v-if="qrDataUrl" :src="qrDataUrl" width="280" height="280" alt="Show order QR code" />
+          </div>
+          <a class="share-link" :href="showOrderUrl" target="_blank" rel="noopener">
+            {{ showOrderShort }}
+          </a>
+          <div class="share-actions">
+            <a class="btn btn-secondary" :href="showOrderUrl" target="_blank" rel="noopener">
+              Open
+            </a>
+            <button class="btn" type="button" @click="copyUrl(showOrderUrl, 'show')">
+              {{ copiedShow ? 'Copied' : 'Copy link' }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </Teleport>
 
     <div v-if="totalItems" ref="listRef" class="bands">
       <div
@@ -223,7 +322,7 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
   padding-bottom: 88px;
 }
 
-.display-bar {
+.share-bar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -231,10 +330,22 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
   margin-bottom: 10px;
 }
 
-.display-label {
+.share-btn {
+  font-weight: 700;
+}
+
+.stage-label {
+  margin-left: 4px;
+  font-size: 0.8rem;
   font-weight: 600;
-  font-size: 0.85rem;
-  margin-right: 4px;
+  color: var(--muted);
+}
+
+a.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
 }
 
 .btn.small {
@@ -252,6 +363,115 @@ onUnmounted(() => window.removeEventListener('keydown', onKeydown))
   .keys {
     display: none;
   }
+}
+
+.share-sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+}
+
+.share-backdrop {
+  position: absolute;
+  inset: 0;
+  border: 0;
+  background: rgba(0, 0, 0, 0.72);
+  cursor: pointer;
+}
+
+.share-panel {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  min-height: 100%;
+  margin: 0 auto;
+  padding: max(16px, env(safe-area-inset-top)) 20px max(24px, env(safe-area-inset-bottom));
+  background: var(--bg);
+  overflow: auto;
+}
+
+@media (min-width: 560px) {
+  .share-sheet {
+    align-items: center;
+    padding: 24px;
+  }
+  .share-panel {
+    min-height: 0;
+    width: min(100%, 28rem);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    box-shadow: 0 16px 48px rgba(0, 0, 0, 0.45);
+    max-height: min(92dvh, 40rem);
+  }
+}
+
+.share-panel-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+}
+
+.share-panel-title {
+  margin: 0;
+  font-size: 1.25rem;
+  font-weight: 700;
+}
+
+.share-close {
+  color: var(--muted);
+}
+
+.share-panel-hint {
+  margin: 0;
+  width: 100%;
+  font-size: 0.85rem;
+  line-height: 1.35;
+}
+
+.share-qr {
+  width: min(70vw, 280px);
+  aspect-ratio: 1;
+  border-radius: var(--radius);
+  background: #fff;
+  overflow: hidden;
+}
+
+.share-qr img {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.share-link {
+  font-family: var(--font-mono);
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--accent);
+  text-align: center;
+  word-break: break-all;
+  text-decoration: none;
+}
+
+.share-link:hover {
+  text-decoration: underline;
+}
+
+.share-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: center;
+  width: 100%;
 }
 
 .bands {

@@ -9,6 +9,8 @@ datasource db {
 
 model Session {
   code         String     @id
+  // Separate code for the live stage display link (same alphabet/length as `code`).
+  viewCode     String     @unique
   title        String?
   createdAt    DateTime   @default(now())
   lastActiveAt DateTime   @default(now())

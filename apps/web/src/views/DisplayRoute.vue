@@ -1,13 +1,15 @@
 <script setup lang="ts">
-import { onUnmounted, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import AppButton from '@/components/ui/AppButton.vue'
-import { fetchSession, SessionFetchError } from '@/lib/session'
+import { fetchViewSession, SessionFetchError } from '@/lib/session'
 import DisplayView from '@/views/DisplayView.vue'
+import ReviewView from '@/views/ReviewView.vue'
 
 const AUTO_RETRY_MS = 5_000
 
 const props = defineProps<{
   code: string
+  mode: 'review' | 'display'
 }>()
 
 const loading = ref(true)
@@ -17,6 +19,10 @@ const autoRetrying = ref(false)
 
 let requestId = 0
 let retryTimer: ReturnType<typeof setTimeout> | null = null
+
+const loadingLabel = computed(() =>
+  props.mode === 'review' ? 'Loading show order…' : 'Loading display…',
+)
 
 function clearRetryTimer() {
   if (retryTimer !== null) {
@@ -33,7 +39,7 @@ async function load(code: string) {
   ready.value = false
   error.value = ''
   try {
-    await fetchSession(code)
+    await fetchViewSession(code)
     if (current !== requestId) return
     ready.value = true
   } catch (err) {
@@ -56,9 +62,12 @@ async function load(code: string) {
 }
 
 watch(
-  () => props.code,
-  (code) => {
-    document.title = `Display · ${code} — Sequence Creator`
+  () => [props.code, props.mode] as const,
+  ([code, mode]) => {
+    document.title =
+      mode === 'review'
+        ? `Show · ${code} — Sequence Creator`
+        : `Display · ${code} — Sequence Creator`
     void load(code)
   },
   { immediate: true },
@@ -71,9 +80,10 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <DisplayView v-if="ready" :key="code" :code="code" />
+  <ReviewView v-if="ready && mode === 'review'" :key="`review-${code}`" :code="code" />
+  <DisplayView v-else-if="ready" :key="`display-${code}`" :code="code" />
   <div v-else class="app-shell">
-    <p v-if="loading" class="boot-status muted">Loading display…</p>
+    <p v-if="loading" class="boot-status muted">{{ loadingLabel }}</p>
     <div v-else-if="error" class="boot-error-box stack">
       <p class="boot-error">{{ error }}</p>
       <p v-if="autoRetrying" class="muted retry-note">Retrying automatically every 5 seconds…</p>

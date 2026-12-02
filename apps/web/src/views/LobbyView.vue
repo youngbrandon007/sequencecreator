@@ -58,7 +58,7 @@ async function onJoin() {
     <div class="panel stack">
       <div class="row">
         <div class="grow">
-          <label class="label" for="title">Session title (optional)</label>
+          <label class="label" for="title">Workspace name (optional)</label>
           <input id="title" v-model="title" class="field" placeholder="Friday show" />
         </div>
         <div class="align-end">

@@ -12,21 +12,31 @@ export class JoinCodeService {
     private readonly config: ConfigService<AppConfig, true>,
   ) {}
 
-  async generateUnique(): Promise<string> {
+  /**
+   * Allocates a code unused as either an edit code or a view code.
+   * Pass `exclude` to also avoid codes chosen in the same request (e.g. edit vs view).
+   */
+  async generateUnique(exclude: Iterable<string> = []): Promise<string> {
     const length = this.config.get('joinCodeLength', { infer: true });
+    const blocked = new Set(
+      [...exclude].map((code) => code.trim().toUpperCase()).filter(Boolean),
+    );
 
-    for (let attempt = 0; attempt < 20; attempt++) {
+    for (let attempt = 0; attempt < 40; attempt++) {
       const code = this.randomCode(length);
-      const existing = await this.prisma.session.findUnique({
-        where: { code },
+      if (blocked.has(code)) {
+        continue;
+      }
+      const taken = await this.prisma.session.findFirst({
+        where: { OR: [{ code }, { viewCode: code }] },
         select: { code: true },
       });
-      if (!existing) {
+      if (!taken) {
         return code;
       }
     }
 
-    throw new Error('Unable to allocate a unique join code');
+    throw new Error('Unable to allocate a unique session code');
   }
 
   private randomCode(length: number): string {

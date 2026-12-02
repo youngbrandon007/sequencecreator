@@ -8,7 +8,9 @@ import {
   onUnmounted,
   ref,
   shallowRef,
+  watch,
 } from 'vue'
+import SortSelect from '@/components/SortSelect.vue'
 import AppButton from '@/components/ui/AppButton.vue'
 import { randomId } from '@/lib/ids'
 import {
@@ -18,13 +20,31 @@ import {
   readShowSlot,
   type LiveSession,
 } from '@/lib/session'
+import {
+  compareLocale,
+  readSortPref,
+  writeSortPref,
+} from '@/lib/sort-pref'
+
+const UNUSED_SORT = ['added', 'event-asc', 'title-asc', 'people-asc'] as const
+type UnusedSort = (typeof UNUSED_SORT)[number]
 
 const props = defineProps<{ session: LiveSession }>()
 
 const tick = shallowRef(0)
 const eventsTick = shallowRef(0)
+const unusedSort = ref<UnusedSort>(readSortPref('showUnusedSort', 'added', UNUSED_SORT))
 const unusedEl = ref<HTMLElement | null>(null)
 const showEl = ref<HTMLElement | null>(null)
+
+watch(unusedSort, (value) => writeSortPref('showUnusedSort', value))
+
+const unusedSortOptions = [
+  { value: 'added', label: 'Added order' },
+  { value: 'event-asc', label: 'Event A–Z' },
+  { value: 'title-asc', label: 'Title A–Z' },
+  { value: 'people-asc', label: 'People A–Z' },
+]
 let unusedSortable: Sortable | null = null
 let showSortable: Sortable | null = null
 let entriesObserver: (() => void) | null = null
@@ -69,9 +89,29 @@ const entryById = computed(() => {
 
 const usedIds = computed(() => new Set(showSlots.value.map((s) => s.entryId)))
 
-const unused = computed(() =>
-  entries.value.filter((e) => e.id && !usedIds.value.has(e.id)),
-)
+const unused = computed(() => {
+  const list = entries.value.filter((e) => e.id && !usedIds.value.has(e.id))
+  const mode = unusedSort.value
+  if (mode === 'added') return list
+  return [...list].sort((a, b) => {
+    switch (mode) {
+      case 'event-asc':
+        return (
+          compareLocale(getEventName(a), getEventName(b)) ||
+          compareLocale(entryTitle(a), entryTitle(b))
+        )
+      case 'title-asc':
+        return compareLocale(entryTitle(a), entryTitle(b))
+      case 'people-asc':
+        return (
+          compareLocale(a.people.join(', '), b.people.join(', ')) ||
+          compareLocale(entryTitle(a), entryTitle(b))
+        )
+      default:
+        return 0
+    }
+  })
+})
 
 const orderedShow = computed(() =>
   showSlots.value
@@ -228,6 +268,8 @@ function addAllUnused() {
 }
 
 function clearShow() {
+  if (!orderedShow.value.length) return
+  if (!window.confirm('Are you sure? This clears the whole show order.')) return
   props.session.doc.transact(() => {
     props.session.show.delete(0, props.session.show.length)
   })
@@ -257,7 +299,10 @@ function addTap(entryId: string) {
 
     <div class="board">
       <section class="panel column">
-        <h3>Unused ({{ unused.length }})</h3>
+        <div class="column-head">
+          <h3>Unused ({{ unused.length }})</h3>
+          <SortSelect v-model="unusedSort" :options="unusedSortOptions" label="Sort" />
+        </div>
         <div ref="unusedEl" class="list">
           <article
             v-for="entry in unused"
@@ -343,6 +388,17 @@ function addTap(entryId: string) {
 }
 .column {
   padding: 8px 10px;
+}
+.column-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.column-head h3 {
+  margin: 0;
 }
 .column h3 {
   font-family: var(--font-sans);

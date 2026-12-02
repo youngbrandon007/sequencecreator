@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
+import SortSelect from '@/components/SortSelect.vue'
 import {
   analyzeShow,
   flattenAndSort,
@@ -13,11 +14,30 @@ import {
   readLineup,
   type LiveSession,
 } from '@/lib/session'
+import {
+  compareLocale,
+  compareNumber,
+  readSortPref,
+  writeSortPref,
+} from '@/lib/sort-pref'
 import { useDeepTick } from '@/lib/yjs'
+
+const CONFLICT_SORT = ['closest', 'severity', 'name-asc', 'position'] as const
+type ConflictSort = (typeof CONFLICT_SORT)[number]
 
 const props = defineProps<{ session: LiveSession }>()
 
 const tick = useDeepTick(props.session.entries, props.session.show, props.session.events)
+const sortMode = ref<ConflictSort>(readSortPref('analysisSort', 'closest', CONFLICT_SORT))
+
+watch(sortMode, (value) => writeSortPref('analysisSort', value))
+
+const sortOptions = [
+  { value: 'closest', label: 'Closest first' },
+  { value: 'severity', label: 'Severity' },
+  { value: 'name-asc', label: 'Name A–Z' },
+  { value: 'position', label: 'Show position' },
+]
 
 const acts = computed<ShowAct[]>(() => {
   void tick.value
@@ -35,12 +55,38 @@ const acts = computed<ShowAct[]>(() => {
 
 const analysis = computed(() => analyzeShow(acts.value))
 
+const severityRank = { critical: 0, warning: 1, ok: 2 } as const
+
+function sortConflicts(list: Conflict[]): Conflict[] {
+  const mode = sortMode.value
+  if (mode === 'closest') return list
+  return [...list].sort((a, b) => {
+    switch (mode) {
+      case 'severity':
+        return (
+          compareNumber(
+            severityRank[getSeverity(a.entriesBetween)],
+            severityRank[getSeverity(b.entriesBetween)],
+          ) ||
+          compareNumber(a.entriesBetween, b.entriesBetween) ||
+          compareNumber(a.index, b.index)
+        )
+      case 'name-asc':
+        return compareLocale(a.name, b.name) || compareNumber(a.index, b.index)
+      case 'position':
+        return compareNumber(a.index, b.index) || compareNumber(a.entriesBetween, b.entriesBetween)
+      default:
+        return 0
+    }
+  })
+}
+
 const peopleConflicts = computed<Conflict[]>(() =>
-  flattenAndSort(analysis.value.byPerson),
+  sortConflicts(flattenAndSort(analysis.value.byPerson)),
 )
 
 const eventConflicts = computed<Conflict[]>(() =>
-  flattenAndSort(analysis.value.byEvent),
+  sortConflicts(flattenAndSort(analysis.value.byEvent)),
 )
 
 function summarize(conflicts: Conflict[]) {
@@ -69,6 +115,11 @@ function getTitle(index: number): string {
     </p>
 
     <template v-else>
+      <div class="toolbar">
+        <p class="muted blurb">Conflicts based on the current show order.</p>
+        <SortSelect v-model="sortMode" :options="sortOptions" />
+      </div>
+
       <!-- People Conflicts Section -->
       <section class="section">
         <header class="section-header">
@@ -149,6 +200,20 @@ function getTitle(index: number): string {
 </template>
 
 <style scoped>
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.blurb {
+  margin: 0;
+  font-size: 0.85rem;
+  line-height: 1.35;
+}
+
 .section {
   background: color-mix(in srgb, var(--panel) 92%, black);
   border: 1px solid var(--line);

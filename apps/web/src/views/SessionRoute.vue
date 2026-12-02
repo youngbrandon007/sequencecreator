@@ -15,6 +15,7 @@ const router = useRouter()
 const loading = ref(true)
 const ready = ref(false)
 const title = ref<string | null>(null)
+const viewCode = ref('')
 const error = ref('')
 
 let requestId = 0
@@ -25,10 +26,12 @@ async function load(code: string) {
   ready.value = false
   error.value = ''
   title.value = null
+  viewCode.value = ''
   try {
     const session = await fetchSession(code)
     if (current !== requestId) return
     title.value = session.title
+    viewCode.value = session.viewCode
     ready.value = true
   } catch (err) {
     if (current !== requestId) return
@@ -83,9 +86,11 @@ watch(
       v-else-if="ready"
       :key="code"
       :code="code"
+      :view-code="viewCode"
       :title="title"
       :tab="tab"
       @leave="router.push('/')"
+      @update:title="title = $event"
     />
   </div>
 </template>

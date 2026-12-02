@@ -12,6 +12,8 @@ const props = defineProps<{
   modelValue: string[]
   roster: string[]
   placeholder?: string
+  /** Keep the field on one line (entries mobile rows). */
+  compact?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -51,7 +53,7 @@ watch(
   },
 )
 
-watch(text, () => nextTick(resize))
+watch([text, () => props.compact], () => nextTick(resize))
 
 const matches = computed(() =>
   autocompleteCandidates(tokenBounds(text.value, caret.value).token, props.roster),
@@ -144,6 +146,7 @@ function onKeydown(event: KeyboardEvent) {
     <textarea
       ref="inputRef"
       class="field people-field"
+      :class="{ compact }"
       rows="1"
       :value="text"
       :placeholder="placeholder ?? 'person, person'"
@@ -192,6 +195,12 @@ function onKeydown(event: KeyboardEvent) {
   line-height: 1.35;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+  field-sizing: content;
+}
+
+.people-field.compact {
+  min-height: var(--touch);
+  /* Still grows via resize() when names wrap onto more lines */
   field-sizing: content;
 }
 
