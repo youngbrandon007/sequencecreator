@@ -1,0 +1,7 @@
+# HTTP first so the VM is reachable by IP before DNS cutover.
+# After sequencecreator.com points here, swap in deploy/Caddyfile.https
+# (or set CADDYFILE=Caddyfile.https) and reload Caddy for Let's Encrypt.
+:80 {
+	encode gzip
+	reverse_proxy app:3001
+}
