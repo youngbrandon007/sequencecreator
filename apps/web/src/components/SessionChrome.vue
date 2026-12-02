@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { nextTick, ref, watch } from 'vue'
 import { parseBackup } from '@/lib/transfer'
 import { readBackup, restoreBackup } from '@/lib/transfer-apply'
-import type { LiveSession } from '@/lib/session'
+import { SessionFetchError, updateSessionTitle, type LiveSession } from '@/lib/session'
 
 const props = defineProps<{
   code: string
@@ -12,11 +12,26 @@ const props = defineProps<{
   session: LiveSession | null
 }>()
 
-defineEmits<{ leave: [] }>()
+const emit = defineEmits<{
+  leave: []
+  'update:title': [title: string | null]
+}>()
 
 const note = ref('')
 const noteBad = ref(false)
 const fileRef = ref<HTMLInputElement | null>(null)
+const editingTitle = ref(false)
+const titleDraft = ref('')
+const titleInput = ref<HTMLInputElement | null>(null)
+const savingTitle = ref(false)
+
+watch(
+  () => props.title,
+  (value) => {
+    if (!editingTitle.value) titleDraft.value = value?.trim() ?? ''
+  },
+  { immediate: true },
+)
 
 function setNote(text: string, bad = false) {
   note.value = text
@@ -53,13 +68,82 @@ async function onRestore(event: Event) {
   restoreBackup(props.session, parsed.value)
   setNote('Backup restored.')
 }
+
+async function startEditTitle() {
+  if (savingTitle.value) return
+  titleDraft.value = props.title?.trim() ?? ''
+  editingTitle.value = true
+  await nextTick()
+  titleInput.value?.focus()
+  titleInput.value?.select()
+}
+
+async function saveTitle() {
+  if (!editingTitle.value || savingTitle.value) return
+  const next = titleDraft.value.trim() || null
+  const current = props.title?.trim() || null
+  editingTitle.value = false
+  if (next === current) {
+    titleDraft.value = current ?? ''
+    return
+  }
+  savingTitle.value = true
+  try {
+    const session = await updateSessionTitle(props.code, next)
+    emit('update:title', session.title)
+    setNote(session.title ? 'Workspace renamed.' : 'Workspace name cleared.')
+  } catch (err) {
+    titleDraft.value = current ?? ''
+    setNote(
+      err instanceof SessionFetchError ? err.message : 'Could not update the workspace name.',
+      true,
+    )
+  } finally {
+    savingTitle.value = false
+  }
+}
+
+function cancelEditTitle() {
+  editingTitle.value = false
+  titleDraft.value = props.title?.trim() ?? ''
+}
+
+function onTitleKeydown(event: KeyboardEvent) {
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    void saveTitle()
+  } else if (event.key === 'Escape') {
+    event.preventDefault()
+    cancelEditTitle()
+  }
+}
 </script>
 
 <template>
   <header class="chrome">
     <span class="dot" :class="{ on: connected }" :title="status" />
     <span class="code">{{ code }}</span>
-    <span v-if="title" class="title">{{ title }}</span>
+    <input
+      v-if="editingTitle"
+      ref="titleInput"
+      v-model="titleDraft"
+      class="field title-input"
+      maxlength="120"
+      placeholder="Workspace name"
+      aria-label="Workspace name"
+      enterkeyhint="done"
+      @keydown="onTitleKeydown"
+      @blur="saveTitle"
+    />
+    <button
+      v-else
+      class="title-btn"
+      type="button"
+      :title="title ? 'Rename workspace' : 'Add workspace name'"
+      @click="startEditTitle"
+    >
+      <span class="title-text">{{ title?.trim() || 'Add workspace name' }}</span>
+    </button>
     <span v-if="!connected" class="status">{{ status }}</span>
     <span v-else-if="note" class="note" :class="{ bad: noteBad }">{{ note }}</span>
     <span class="tools">
@@ -74,7 +158,7 @@ async function onRestore(event: Event) {
           @change="onRestore"
         />
       </template>
-      <button class="leave" type="button" @click="$emit('leave')">Leave</button>
+      <button class="leave" type="button" @click="emit('leave')">Leave</button>
     </span>
   </header>
 </template>
@@ -103,12 +187,34 @@ async function onRestore(event: Event) {
   font-weight: 600;
   letter-spacing: 0.12em;
 }
-.title {
+.title-btn {
   min-width: 0;
+  max-width: 14rem;
+  min-height: 32px;
+  padding: 0 6px;
+  border: 1px dashed transparent;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--muted);
+  font-size: 0.85rem;
+  text-align: left;
+}
+.title-btn:hover {
+  border-color: var(--line);
+  color: var(--ink);
+}
+.title-text {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--muted);
+}
+.title-input {
+  flex: 1 1 10rem;
+  min-width: 0;
+  max-width: 16rem;
+  min-height: 32px;
+  padding: 4px 8px;
   font-size: 0.85rem;
 }
 .status {

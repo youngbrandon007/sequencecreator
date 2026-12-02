@@ -6,6 +6,7 @@ import {
   HttpCode,
   HttpStatus,
   Param,
+  Patch,
   Post,
   UseGuards,
 } from '@nestjs/common';
@@ -16,6 +17,7 @@ import {
   RateLimitGuard,
 } from '../common/rate-limit/rate-limit.guard';
 import { CreateSessionDto } from './dto/create-session.dto';
+import { UpdateSessionDto } from './dto/update-session.dto';
 import { SessionsService } from './sessions.service';
 
 @Controller('api/sessions')
@@ -34,6 +36,15 @@ export class SessionsController {
   @RateLimit('lookup')
   findOne(@Param('code', ParseJoinCodePipe) code: string) {
     return this.sessions.findOne(code);
+  }
+
+  @Patch(':code')
+  @RateLimit('lookup')
+  update(
+    @Param('code', ParseJoinCodePipe) code: string,
+    @Body() dto: UpdateSessionDto,
+  ) {
+    return this.sessions.update(code, dto);
   }
 
   @Delete(':code')

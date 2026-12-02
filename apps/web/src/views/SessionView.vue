@@ -17,11 +17,15 @@ import type { SessionTab } from '@/router'
 
 const props = defineProps<{
   code: string
+  viewCode: string
   title: string | null
   tab: SessionTab
 }>()
 
-const emit = defineEmits<{ leave: [] }>()
+const emit = defineEmits<{
+  leave: []
+  'update:title': [title: string | null]
+}>()
 
 const router = useRouter()
 
@@ -97,6 +101,7 @@ function leave() {
         :connected="connected && synced"
         :session="session"
         @leave="leave"
+        @update:title="emit('update:title', $event)"
       />
 
       <nav class="tabs" aria-label="Session sections">
@@ -119,7 +124,11 @@ function leave() {
     <EntriesTab v-else-if="session && tab === 'entries'" :session="session" />
     <ShowTab v-else-if="session && tab === 'show'" :session="session" />
     <AnalysisTab v-else-if="session && tab === 'analysis'" :session="session" />
-    <LiveTab v-else-if="session && tab === 'live'" :session="session" :code="code" />
+    <LiveTab
+      v-else-if="session && tab === 'live'"
+      :session="session"
+      :view-code="viewCode"
+    />
   </div>
 </template>
 

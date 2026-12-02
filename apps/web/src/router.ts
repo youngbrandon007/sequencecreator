@@ -50,9 +50,36 @@ export const router = createRouter({
         if (!code) return true
         const { code: _, view, ...query } = to.query
         return view === 'display'
-          ? { name: 'display', params: { code }, query }
+          ? { name: 'legacy-display', params: { code }, query }
           : { name: 'session', params: { code, tab: lastTab(code) } }
       },
+    },
+    {
+      // Fixed stage display — longer path so /v/:code stays the short show-order link
+      path: '/v/:code/d',
+      name: 'display',
+      component: () => import('@/views/DisplayRoute.vue'),
+      props: (to) => ({
+        code: String(to.params.code).toUpperCase(),
+        mode: 'display' as const,
+      }),
+    },
+    {
+      // Scrollable full show order (phones / review) — shortest public link
+      path: '/v/:code',
+      name: 'view',
+      component: () => import('@/views/DisplayRoute.vue'),
+      props: (to) => ({
+        code: String(to.params.code).toUpperCase(),
+        mode: 'review' as const,
+      }),
+    },
+    {
+      path: '/d/:code',
+      redirect: (to) => ({
+        name: 'display',
+        params: { code: String(to.params.code).toUpperCase() },
+      }),
     },
     {
       path: '/s/:code',
@@ -62,9 +89,10 @@ export const router = createRouter({
       },
     },
     {
+      // Old display URLs used the edit join code — resolve and send to /d/:viewCode.
       path: '/s/:code/display',
-      name: 'display',
-      component: () => import('@/views/DisplayRoute.vue'),
+      name: 'legacy-display',
+      component: () => import('@/views/LegacyDisplayRedirect.vue'),
       props: (to) => ({ code: String(to.params.code).toUpperCase() }),
     },
     {

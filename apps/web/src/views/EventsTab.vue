@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
+import SortSelect from '@/components/SortSelect.vue'
 import AppButton from '@/components/ui/AppButton.vue'
 import {
   eventUsage,
@@ -13,8 +14,18 @@ import {
   type EventSnapshot,
   type LiveSession,
 } from '@/lib/session'
+import {
+  compareLocale,
+  compareNumber,
+  readSortPref,
+  writeSortPref,
+} from '@/lib/sort-pref'
 import { useDeepTick } from '@/lib/yjs'
 import { plural, vFocus } from '@/lib/ui'
+
+const EVENT_SORT = ['name-asc', 'name-desc', 'used-desc', 'used-asc', 'unused-first'] as const
+type EventSort = (typeof EVENT_SORT)[number]
+
 const props = defineProps<{ session: LiveSession }>()
 
 const tick = useDeepTick(props.session.events, props.session.entries)
@@ -22,18 +33,44 @@ const newEventName = ref('')
 const editingId = ref<string | null>(null)
 const editingName = ref('')
 const editingOriginal = ref('')
+const sortMode = ref<EventSort>(readSortPref('eventsSort', 'name-asc', EVENT_SORT))
 
-const sortedEvents = computed(() => {
-  void tick.value
-  return props.session.events
-    .toArray()
-    .map((m) => readEvent(m))
-    .sort((a, b) => a.name.localeCompare(b.name))
-})
+watch(sortMode, (value) => writeSortPref('eventsSort', value))
+
+const sortOptions = [
+  { value: 'name-asc', label: 'Name A–Z' },
+  { value: 'name-desc', label: 'Name Z–A' },
+  { value: 'used-desc', label: 'Most used' },
+  { value: 'used-asc', label: 'Least used' },
+  { value: 'unused-first', label: 'Unused first' },
+]
 
 const usage = computed(() => {
   void tick.value
   return eventUsage(props.session)
+})
+
+const sortedEvents = computed(() => {
+  void tick.value
+  const list = props.session.events.toArray().map((m) => readEvent(m))
+  const usageMap = usage.value
+  const mode = sortMode.value
+  return list.sort((a, b) => {
+    const ua = usageMap.get(a.id) ?? 0
+    const ub = usageMap.get(b.id) ?? 0
+    switch (mode) {
+      case 'name-desc':
+        return compareLocale(b.name, a.name)
+      case 'used-desc':
+        return compareNumber(ub, ua) || compareLocale(a.name, b.name)
+      case 'used-asc':
+        return compareNumber(ua, ub) || compareLocale(a.name, b.name)
+      case 'unused-first':
+        return compareNumber(Number(ua > 0), Number(ub > 0)) || compareLocale(a.name, b.name)
+      default:
+        return compareLocale(a.name, b.name)
+    }
+  })
 })
 
 const unusedCount = computed(
@@ -105,9 +142,12 @@ function loadDefaults() {
 
 <template>
   <div class="stack">
-    <p class="muted blurb">
-      Master list of event types. Names auto-suggest when creating entries.
-    </p>
+    <div class="toolbar">
+      <p class="muted blurb">
+        Master list of event types. Names auto-suggest when creating entries.
+      </p>
+      <SortSelect v-model="sortMode" :options="sortOptions" />
+    </div>
     <div class="add-form">
       <input
         v-model="newEventName"
@@ -201,6 +241,14 @@ function loadDefaults() {
 </template>
 
 <style scoped>
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
 .blurb {
   margin: 0;
   line-height: 1.35;

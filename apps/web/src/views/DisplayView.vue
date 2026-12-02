@@ -127,6 +127,9 @@ function toggleFullscreen() {
       <span v-if="totalItems > 0" class="position-badge">
         {{ livePosition + 1 }} / {{ totalItems }}
       </span>
+      <RouterLink class="review-link" :to="{ name: 'view', params: { code } }">
+        Full show
+      </RouterLink>
     </div>
 
     <!-- Every band is the same height and shares one fitted text size -->
@@ -206,6 +209,21 @@ function toggleFullscreen() {
   font-family: var(--font-mono), monospace;
   font-size: 2.2vh;
   letter-spacing: 0;
+}
+
+.review-link {
+  pointer-events: auto;
+  margin-left: 1.2vw;
+  font-size: 1.6vh;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--dim);
+  text-decoration: none;
+}
+
+.review-link:hover {
+  color: #fff;
 }
 
 .fullscreen-hint {

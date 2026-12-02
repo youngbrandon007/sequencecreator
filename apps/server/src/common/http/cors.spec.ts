@@ -69,6 +69,9 @@ describe('SPA fallback paths', () => {
   it('falls back for app routes only', () => {
     expect(isSpaFallbackPath('/')).toBe(true);
     expect(isSpaFallbackPath('/s/ABC123/show')).toBe(true);
+    expect(isSpaFallbackPath('/v/ABC123')).toBe(true);
+    expect(isSpaFallbackPath('/v/ABC123/d')).toBe(true);
+    expect(isSpaFallbackPath('/d/ABC123')).toBe(true);
     expect(isSpaFallbackPath('/healthy-snacks')).toBe(true);
     expect(isSpaFallbackPath('/api')).toBe(false);
     expect(isSpaFallbackPath('/api/sessions/ABC123')).toBe(false);
