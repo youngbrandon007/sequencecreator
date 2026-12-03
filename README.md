@@ -1,6 +1,6 @@
 # Sequence Creator
 
-Collaborative show-sequencing application ([sequencecreator.com](https://sequencecreator.com)) with real-time multi-user sync, plus the legacy static GitHub Pages client.
+Collaborative show-sequencing application ([sequencecreator.com](https://sequencecreator.com)) with real-time multi-user sync.
 
 - `apps/server` — NestJS 11 + Prisma 5 (SQLite) + Yjs WebSocket backend (join-code sessions, REST API, optional static SPA serving)
 - `apps/web` — Vue 3 + Vite collaborative UI (Events / People / Entries / Show / Analysis / Live / Stage Display)
@@ -54,7 +54,7 @@ Production currently runs on a single Azure VM with Docker Compose + Caddy. Depl
 
 1. First boot: copy the repo to `~/sequencecreator`, create `.env`, run `docker compose up --build -d`.
 2. Later updates: GitHub Actions workflow `.github/workflows/deploy.yml` builds the image on push to `master`, copies it to the VM, and reloads Compose. Required repo secrets: `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`.
-3. Cut over DNS by pointing the apex `A` record at the VM public IP, then set `CADDYFILE=Caddyfile.https` and disable GitHub Pages for the domain.
+3. Cut over DNS by pointing the apex `A` record at the VM public IP, then set `CADDYFILE=Caddyfile.https`.
 
 ### Single-process Node (without Docker)
 
@@ -103,14 +103,3 @@ node dist/main.js
 | `RATE_LIMIT_CREATE_MAX` | `20` | Max `POST /api/sessions` requests per IP per window |
 | `RATE_LIMIT_LOOKUP_MAX` | `60` | Max `GET`/`DELETE /api/sessions/:code` requests per IP per window |
 | `RATE_LIMIT_WS_MAX` | `60` | Max `/yjs` WebSocket upgrades per IP per window |
-
-## Legacy static client (root)
-
-The original single-user static Vue SPA lives in `src/` and publishes compiled output to `docs/` for GitHub Pages. It is kept intact for backwards compatibility and is independent of the collaborative stack in `apps/`.
-
-```sh
-npm install
-npm run dev
-```
-
-If updating the legacy GitHub Pages client, run `npm run build` at the repo root before merging to `main`.

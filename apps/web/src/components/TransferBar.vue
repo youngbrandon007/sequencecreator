@@ -39,17 +39,21 @@ const PLACEHOLDERS: Record<typeof props.kind, string> = {
   people: 'One person per line, or several separated by commas',
   events: 'One event per line',
   entries: 'One act per line, like: Pairs — Morgan, Casey',
-  show: 'The lineup, one act per line, like: Pairs — Morgan, Casey',
+  show: 'Lineup order. Same-time acts: ＆ Pairs — Blake, Dylan',
 }
 
 function acts(): ActRow[] {
   const lookup = eventLookup(props.session.events)
-  const entries =
-    props.kind === 'show'
-      ? readLineup(props.session).map((item) => item.entry)
-      : props.session.entries.toArray().map(readEntry)
-  return entries.map((entry, index) => ({
-    title: entry.name,
+  if (props.kind === 'show') {
+    return readLineup(props.session).map((item, index) => ({
+      event: lookup.name(item.entry),
+      people: item.entry.people,
+      percentage: item.entry.percentage,
+      line: index + 1,
+      withPrevious: item.withPrevious,
+    }))
+  }
+  return props.session.entries.toArray().map(readEntry).map((entry, index) => ({
     event: lookup.name(entry),
     people: entry.people,
     percentage: entry.percentage,

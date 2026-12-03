@@ -4,9 +4,10 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   eventLookup,
-  readLineup,
+  readLineupBeats,
   readLivePosition,
   type EntrySnapshot,
+  type LineupBeat,
   type LiveSession,
 } from '@/lib/session'
 import { useDeepTick } from '@/lib/yjs'
@@ -23,9 +24,9 @@ const tick = useDeepTick(
   props.session.meta,
 )
 
-const showLineup = computed(() => {
+const showBeats = computed(() => {
   void tick.value
-  return readLineup(props.session)
+  return readLineupBeats(props.session)
 })
 
 const events = computed(() => {
@@ -33,7 +34,7 @@ const events = computed(() => {
   return eventLookup(props.session.events)
 })
 
-const totalItems = computed(() => showLineup.value.length)
+const totalItems = computed(() => showBeats.value.length)
 
 const livePosition = computed(() => {
   void tick.value
@@ -44,14 +45,22 @@ function getEventName(entry: EntrySnapshot): string {
   return events.value.name(entry) || 'no event'
 }
 
+function beatLabel(beat: LineupBeat): string {
+  return beat.items
+    .map((item) =>
+      [getEventName(item.entry), item.entry.people.join(', ')].filter(Boolean).join(' — '),
+    )
+    .join(' + ')
+}
+
 function setPosition(pos: number) {
   if (pos < 0 || pos >= totalItems.value || pos === livePosition.value) return
   props.session.meta.set('livePosition', pos)
 }
 
-function jumpTo(index: number, entry: EntrySnapshot) {
+function jumpTo(index: number, beat: LineupBeat) {
   if (index === livePosition.value) return
-  const act = [getEventName(entry), entry.people.join(', ')].filter(Boolean).join(' — ')
+  const act = beatLabel(beat)
   if (!window.confirm(`Are you sure? Jump every display to act ${index + 1}: ${act}?`)) return
   setPosition(index)
 }
@@ -250,8 +259,8 @@ onUnmounted(() => {
 
     <div v-if="totalItems" ref="listRef" class="bands">
       <div
-        v-for="(item, index) in showLineup"
-        :key="item.slotId"
+        v-for="(beat, index) in showBeats"
+        :key="beat.items.map((item) => item.slotId).join('+')"
         class="band"
         :class="{ now: index === livePosition, past: index < livePosition }"
       >
@@ -261,20 +270,24 @@ onUnmounted(() => {
           :disabled="index === livePosition"
           :aria-label="index === livePosition ? `Act ${index + 1}, on stage now` : `Jump to act ${index + 1}`"
           :title="index === livePosition ? 'On stage now' : 'Jump to this act'"
-          @click="jumpTo(index, item.entry)"
+          @click="jumpTo(index, beat)"
         >
           <span v-if="index === livePosition" class="now-tag">Now</span>
           {{ index + 1 }}
         </button>
-        <span class="event">
-          {{ getEventName(item.entry) }}
-          <span v-if="item.entry.name.trim()" class="entry-name">{{ item.entry.name }}</span>
-        </span>
-        <span class="people">
-          <template v-for="(person, i) in item.entry.people" :key="person">
-            <span class="p">{{ person }}<span v-if="i < item.entry.people.length - 1" class="sep"> ·</span></span>{{ ' ' }}
-          </template>
-        </span>
+        <div class="beat-acts">
+          <div v-for="item in beat.items" :key="item.slotId" class="beat-act">
+            <span class="event">{{ getEventName(item.entry) }}</span>
+            <span class="people">
+              <template v-for="(person, i) in item.entry.people" :key="person">
+                <span class="p"
+                  >{{ person
+                  }}<span v-if="i < item.entry.people.length - 1" class="sep"> ·</span></span
+                >{{ ' ' }}
+              </template>
+            </span>
+          </div>
+        </div>
       </div>
     </div>
     <p v-else class="muted empty">
@@ -483,9 +496,7 @@ a.btn {
 .band {
   display: grid;
   grid-template-columns: 3.6rem minmax(0, 1fr);
-  grid-template-areas:
-    'num event'
-    'num people';
+  grid-template-areas: 'num acts';
   align-items: center;
   column-gap: 10px;
   width: 100%;
@@ -497,6 +508,23 @@ a.btn {
   color: var(--ink);
   text-align: left;
   scroll-margin: 12px 0 96px;
+}
+
+.beat-acts {
+  grid-area: acts;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.beat-act {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas:
+    'event'
+    'people';
+  align-items: baseline;
 }
 
 .band:nth-child(even):not(.now) {
@@ -568,16 +596,6 @@ a.btn {
   color: rgba(0, 0, 0, 0.65);
 }
 
-.entry-name {
-  margin-left: 6px;
-  font-weight: 500;
-  color: var(--muted);
-}
-
-.now .entry-name {
-  color: rgba(0, 0, 0, 0.55);
-}
-
 .people {
   grid-area: people;
   min-width: 0;
@@ -600,9 +618,13 @@ a.btn {
 
 @media (min-width: 768px) {
   .band {
-    grid-template-columns: 3.8rem minmax(0, 1fr) minmax(0, 2.2fr);
-    grid-template-areas: 'num event people';
+    grid-template-columns: 3.8rem minmax(0, 1fr);
     min-height: 60px;
+  }
+
+  .beat-act {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2.2fr);
+    grid-template-areas: 'event people';
   }
 
   .event,

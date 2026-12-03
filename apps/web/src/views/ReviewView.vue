@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } fr
 import {
   connectLiveSession,
   eventLookup,
-  readLineup,
+  readLineupBeats,
   readLivePosition,
   type EntrySnapshot,
   type LiveSession,
@@ -31,9 +31,9 @@ function onSync(s: boolean) {
   synced.value = s
 }
 
-const showLineup = computed(() => {
+const showBeats = computed(() => {
   void tick.value
-  return session.value ? readLineup(session.value) : []
+  return session.value ? readLineupBeats(session.value) : []
 })
 
 const events = computed(() => {
@@ -41,7 +41,7 @@ const events = computed(() => {
   return session.value ? eventLookup(session.value.events) : null
 })
 
-const totalItems = computed(() => showLineup.value.length)
+const totalItems = computed(() => showBeats.value.length)
 
 const livePosition = computed(() => {
   void tick.value
@@ -101,8 +101,8 @@ onUnmounted(() => {
 
     <div v-if="totalItems" ref="listRef" class="bands">
       <div
-        v-for="(item, index) in showLineup"
-        :key="item.slotId"
+        v-for="(beat, index) in showBeats"
+        :key="beat.items.map((item) => item.slotId).join('+')"
         class="band"
         :class="{ now: index === livePosition, past: index < livePosition }"
       >
@@ -110,16 +110,18 @@ onUnmounted(() => {
           <span v-if="index === livePosition" class="now-tag">Now</span>
           {{ index + 1 }}
         </div>
-        <div class="event">
-          {{ getEventName(item.entry) }}
-          <span v-if="item.entry.name.trim()" class="entry-name">{{ item.entry.name }}</span>
-        </div>
-        <div class="people">
-          <template v-for="(person, i) in item.entry.people" :key="person">
-            <span class="p"
-              >{{ person }}<span v-if="i < item.entry.people.length - 1" class="sep"> ·</span></span
-            >{{ ' ' }}
-          </template>
+        <div class="beat-acts">
+          <div v-for="item in beat.items" :key="item.slotId" class="beat-act">
+            <div class="event">{{ getEventName(item.entry) }}</div>
+            <div class="people">
+              <template v-for="(person, i) in item.entry.people" :key="person">
+                <span class="p"
+                  >{{ person
+                  }}<span v-if="i < item.entry.people.length - 1" class="sep"> ·</span></span
+                >{{ ' ' }}
+              </template>
+            </div>
+          </div>
         </div>
       </div>
     </div>
@@ -208,15 +210,30 @@ onUnmounted(() => {
 .band {
   display: grid;
   grid-template-columns: 3.4rem minmax(0, 1fr);
-  grid-template-areas:
-    'num event'
-    'num people';
+  grid-template-areas: 'num acts';
   align-items: center;
   column-gap: 10px;
   min-height: 56px;
   padding: 8px 14px 8px 8px;
   border-bottom: 1px solid var(--line);
   scroll-margin: 72px 0 24px;
+}
+
+.beat-acts {
+  grid-area: acts;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.beat-act {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-areas:
+    'event'
+    'people';
+  align-items: baseline;
 }
 
 .band:nth-child(even):not(.now) {
@@ -270,16 +287,6 @@ onUnmounted(() => {
   color: rgba(0, 0, 0, 0.65);
 }
 
-.entry-name {
-  margin-left: 6px;
-  font-weight: 500;
-  color: var(--dim);
-}
-
-.now .entry-name {
-  color: rgba(0, 0, 0, 0.55);
-}
-
 .people {
   grid-area: people;
   min-width: 0;
@@ -309,9 +316,13 @@ onUnmounted(() => {
 
 @media (min-width: 768px) {
   .band {
-    grid-template-columns: 3.6rem minmax(0, 1fr) minmax(0, 2.2fr);
-    grid-template-areas: 'num event people';
+    grid-template-columns: 3.6rem minmax(0, 1fr);
     min-height: 60px;
+  }
+
+  .beat-act {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2.2fr);
+    grid-template-areas: 'event people';
   }
 
   .event,

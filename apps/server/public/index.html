@@ -196,7 +196,6 @@
         <table>
           <thead>
             <tr>
-              <th>Name</th>
               <th>Event</th>
               <th>People</th>
               <th></th>
@@ -265,7 +264,6 @@
           if (!(item instanceof Y.Map)) return;
           const tr = document.createElement('tr');
           tr.innerHTML = `
-            <td><input data-field="name" data-index="${index}" value="${escapeAttr(item.get('name') || '')}" /></td>
             <td><input data-field="event" data-index="${index}" value="${escapeAttr(item.get('event') || '')}" /></td>
             <td><input data-field="people" data-index="${index}" value="${escapeAttr(item.get('people') || '')}" /></td>
             <td class="actions"><button class="secondary" data-remove="${index}" type="button">Remove</button></td>
@@ -367,7 +365,6 @@
         doc.transact(() => {
           const map = new Y.Map();
           entries.push([map]);
-          map.set('name', '');
           map.set('event', '');
           map.set('people', '');
         });

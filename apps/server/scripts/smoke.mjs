@@ -151,10 +151,10 @@ async function main() {
         });
       });
       doc1.getArray('entries').push([
-        { id: '1', name: 'Bob', event: 'jumprope', people: 'Bob', percentage: '' },
+        { id: '1', event: 'jumprope', people: 'Bob', percentage: '' },
       ]);
       const remote = await got;
-      if (remote[0]?.name === 'Bob') pass('two-client live sync');
+      if (remote[0]?.event === 'jumprope') pass('two-client live sync');
       else fail('two-client live sync', JSON.stringify(remote));
     } catch (e) {
       fail('two-client live sync', e.message);
@@ -175,7 +175,7 @@ async function main() {
       await waitSynced(pA, 'writer');
       docA.getMap('meta').set('title', 'persisted-title');
       docA.getArray('entries').push([
-        { id: '2', name: 'Amy', event: 'dance', people: 'Amy', percentage: '100' },
+        { id: '2', event: 'dance', people: 'Amy', percentage: '100' },
       ]);
       await new Promise((r) => setTimeout(r, 500));
     } finally {
@@ -192,9 +192,9 @@ async function main() {
       await new Promise((r) => setTimeout(r, 300));
       const entries = docB.getArray('entries').toJSON();
       const title = docB.getMap('meta').get('title');
-      const names = entries.map((e) => e.name).sort().join(',');
-      if (names.includes('Amy') && names.includes('Bob') && title === 'persisted-title') {
-        pass('persist + reconnect', names);
+      const events = entries.map((e) => e.event).sort().join(',');
+      if (events.includes('dance') && events.includes('jumprope') && title === 'persisted-title') {
+        pass('persist + reconnect', events);
       } else {
         fail(
           'persist + reconnect',
@@ -217,11 +217,11 @@ async function main() {
     const p2 = connect(code, doc2);
     try {
       await Promise.all([waitSynced(p1, 'c1'), waitSynced(p2, 'c2')]);
-      doc1.getArray('entries').push([{ id: 'c1', name: 'Concurrent1' }]);
-      doc2.getArray('entries').push([{ id: 'c2', name: 'Concurrent2' }]);
+      doc1.getArray('entries').push([{ id: 'c1', event: 'Concurrent1' }]);
+      doc2.getArray('entries').push([{ id: 'c2', event: 'Concurrent2' }]);
       await new Promise((r) => setTimeout(r, 800));
-      const a = doc1.getArray('entries').toJSON().map((e) => e.name);
-      const b = doc2.getArray('entries').toJSON().map((e) => e.name);
+      const a = doc1.getArray('entries').toJSON().map((e) => e.event);
+      const b = doc2.getArray('entries').toJSON().map((e) => e.event);
       if (a.includes('Concurrent1') && a.includes('Concurrent2') &&
           b.includes('Concurrent1') && b.includes('Concurrent2')) {
         pass('concurrent edits converge');

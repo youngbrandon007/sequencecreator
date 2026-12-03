@@ -41,14 +41,34 @@ function resize() {
   el.style.height = `${el.scrollHeight}px`
 }
 
-onMounted(() => nextTick(resize))
+function onFormSubmit() {
+  commit()
+}
+
+onMounted(() => {
+  nextTick(resize)
+  inputRef.value?.form?.addEventListener('submit', onFormSubmit)
+})
+
+onBeforeUnmount(() => {
+  inputRef.value?.form?.removeEventListener('submit', onFormSubmit)
+  commit()
+})
 
 watch(
   () => props.modelValue,
   (people) => {
-    // Don't clobber separators the user is still typing
-    if (baseline.value !== null) return
     const joined = joinPeople(people)
+    // Don't clobber separators the user is still typing — but do accept
+    // an external clear (e.g. quick-add form reset after Enter).
+    if (baseline.value !== null) {
+      if (people.length === 0) {
+        text.value = ''
+        baseline.value = null
+        showDropdown.value = false
+      }
+      return
+    }
     if (joined !== text.value) text.value = joined
   },
 )
@@ -98,8 +118,6 @@ function onBlur() {
   }, 150)
 }
 
-onBeforeUnmount(commit)
-
 function selectSuggestion(suggestion: string) {
   const el = inputRef.value
   if (!el) return
@@ -129,14 +147,24 @@ function onKeydown(event: KeyboardEvent) {
     event.preventDefault()
     selectedIndex.value =
       (selectedIndex.value - 1 + matches.value.length) % matches.value.length
-  } else if (open && (event.key === 'Enter' || event.key === 'Tab')) {
+  } else if (open && event.key === 'Tab') {
     event.preventDefault()
     selectSuggestion(matches.value[selectedIndex.value]!)
   } else if (open && event.key === 'Escape') {
     showDropdown.value = false
   } else if (event.key === 'Enter') {
     event.preventDefault()
-    inputRef.value?.blur()
+    commit()
+    showDropdown.value = false
+    const form = inputRef.value?.form
+    if (form) {
+      form.requestSubmit()
+      // Drop the edit lock so a form reset (e.g. cleared draft) can show.
+      baseline.value = null
+      text.value = joinPeople(props.modelValue)
+    } else {
+      inputRef.value?.blur()
+    }
   }
 }
 </script>

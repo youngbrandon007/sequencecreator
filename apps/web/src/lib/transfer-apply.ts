@@ -11,6 +11,7 @@ import {
   readEntry,
   readEvent,
   readLineup,
+  readLineupBeats,
   readLivePosition,
   readPerson,
   type LiveSession,
@@ -21,8 +22,8 @@ function clear(arr: Y.Array<Y.Map<unknown>>) {
   if (arr.length) arr.delete(0, arr.length)
 }
 
-function actKey(title: string, event: string, people: string[]): string {
-  return [title.trim().toLowerCase(), event.trim().toLowerCase(), people.map((p) => p.trim().toLowerCase()).join('\0')].join('|')
+function actKey(event: string, people: string[]): string {
+  return [event.trim().toLowerCase(), people.map((p) => p.trim().toLowerCase()).join('\0')].join('|')
 }
 
 function countLabel(count: number, one: string, many: string): string {
@@ -69,11 +70,11 @@ export function importEntries(session: LiveSession, acts: ActRow[]): string {
     const keys = new Set(
       session.entries.toArray().map((map) => {
         const entry = readEntry(map)
-        return actKey(entry.name, lookup.name(entry), entry.people)
+        return actKey(lookup.name(entry), entry.people)
       }),
     )
     for (const act of acts) {
-      const key = actKey(act.title, act.event, act.people)
+      const key = actKey(act.event, act.people)
       if (keys.has(key)) {
         skipped++
         continue
@@ -82,7 +83,6 @@ export function importEntries(session: LiveSession, acts: ActRow[]): string {
       const people = act.people.map((name) => getOrCreatePerson(session, name)).filter(Boolean)
       session.entries.push([
         createEntryMap({
-          name: act.title,
           event: event?.name ?? act.event,
           eventId: event?.id ?? '',
           people,
@@ -106,14 +106,14 @@ export function importShow(session: LiveSession, acts: ActRow[]): string {
     const available = new Map<string, string[]>()
     for (const map of session.entries.toArray()) {
       const entry = readEntry(map)
-      const key = actKey(entry.name, lookup.name(entry), entry.people)
+      const key = actKey(lookup.name(entry), entry.people)
       const list = available.get(key) ?? []
       list.push(entry.id)
       available.set(key, list)
     }
     const entryIds: string[] = []
     for (const act of acts) {
-      const key = actKey(act.title, act.event, act.people)
+      const key = actKey(act.event, act.people)
       const existing = available.get(key)?.shift()
       if (existing) {
         entryIds.push(existing)
@@ -125,7 +125,6 @@ export function importShow(session: LiveSession, acts: ActRow[]): string {
       session.entries.push([
         createEntryMap({
           id,
-          name: act.title,
           event: event?.name ?? act.event,
           eventId: event?.id ?? '',
           people,
@@ -135,21 +134,32 @@ export function importShow(session: LiveSession, acts: ActRow[]): string {
       created++
     }
     clear(session.show)
-    for (const entryId of entryIds) session.show.push([createShowSlotMap(entryId)])
+    for (let i = 0; i < entryIds.length; i++) {
+      const withPrevious = i > 0 && acts[i]?.withPrevious === true
+      session.show.push([
+        createShowSlotMap(entryIds[i]!, { withPrevious }),
+      ])
+    }
   })
   const createdNote = created ? ` Created ${countLabel(created, 'new act', 'new acts')}.` : ''
-  return `Show order is now ${countLabel(acts.length, 'act', 'acts')}.${createdNote}`
+  const beats = acts.reduce((n, act, i) => n + (i > 0 && act.withPrevious ? 0 : 1), 0)
+  return `Show order is now ${countLabel(beats, 'spot', 'spots')} (${countLabel(acts.length, 'act', 'acts')}).${createdNote}`
 }
 
 export function readBackup(session: LiveSession): SessionBackup {
   const lineup = readLineup(session)
+  const beatCount = readLineupBeats(session).length
   return {
     version: 1,
     people: session.people.toArray().map(readPerson),
     events: session.events.toArray().map(readEvent),
     entries: session.entries.toArray().map(readEntry),
-    show: lineup.map((item) => ({ id: item.slotId, entryId: item.entry.id })),
-    livePosition: readLivePosition(session.meta, lineup.length),
+    show: lineup.map((item) => ({
+      id: item.slotId,
+      entryId: item.entry.id,
+      withPrevious: item.withPrevious,
+    })),
+    livePosition: readLivePosition(session.meta, beatCount),
   }
 }
 
@@ -172,7 +182,6 @@ export function restoreBackup(session: LiveSession, backup: SessionBackup): void
       session.entries.push([
         createEntryMap({
           id,
-          name: entry.name,
           event: entry.event,
           eventId: entry.eventId,
           people: entry.people,
@@ -184,6 +193,7 @@ export function restoreBackup(session: LiveSession, backup: SessionBackup): void
       const map = new Y.Map<unknown>()
       map.set('id', slot.id || randomId())
       map.set('entryId', entryIds.get(slot.entryId) ?? slot.entryId)
+      map.set('withPrevious', slot.withPrevious === true)
       session.show.push([map])
     }
     session.meta.set('livePosition', backup.livePosition)

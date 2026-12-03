@@ -21,7 +21,6 @@ export type ViewSessionInfo = {
 
 export type EntrySnapshot = {
   id: string
-  name: string
   event: string
   eventId: string  // Links to event in events list; if empty, falls back to 'event' string
   people: string[]
@@ -31,6 +30,11 @@ export type EntrySnapshot = {
 export type ShowSlotSnapshot = {
   id: string
   entryId: string
+  /**
+   * When true, this slot runs at the same time as the previous show slot
+   * (and any earlier slots already joined to that beat).
+   */
+  withPrevious: boolean
 }
 
 const SCHEMA_VERSION = 2
@@ -290,7 +294,6 @@ export function readEntry(map: Y.Map<unknown>): EntrySnapshot {
   }
   return {
     id: idOf(map),
-    name: String(map.get('name') ?? ''),
     event: String(map.get('event') ?? ''),
     eventId: String(map.get('eventId') ?? ''),
     people,
@@ -302,14 +305,23 @@ export function readShowSlot(map: Y.Map<unknown>): ShowSlotSnapshot {
   return {
     id: idOf(map),
     entryId: String(map.get('entryId') ?? ''),
+    withPrevious: map.get('withPrevious') === true,
   }
 }
 
-export function createShowSlotMap(entryId: string): Y.Map<unknown> {
+export function createShowSlotMap(
+  entryId: string,
+  opts?: { id?: string; withPrevious?: boolean },
+): Y.Map<unknown> {
   const map = new Y.Map<unknown>()
-  map.set('id', randomId())
+  map.set('id', opts?.id ?? randomId())
   map.set('entryId', entryId)
+  map.set('withPrevious', opts?.withPrevious === true)
   return map
+}
+
+export function setSlotWithPrevious(map: Y.Map<unknown>, withPrevious: boolean): void {
+  map.set('withPrevious', withPrevious)
 }
 
 export function createEntryMap(
@@ -317,7 +329,6 @@ export function createEntryMap(
 ): Y.Map<unknown> {
   const map = new Y.Map<unknown>()
   map.set('id', partial?.id ?? randomId())
-  map.set('name', partial?.name ?? '')
   map.set('event', partial?.event ?? '')
   map.set('eventId', partial?.eventId ?? '')
   map.set('percentage', partial?.percentage ?? '')
@@ -354,7 +365,6 @@ export function removeEntry(session: LiveSession, id: string): void {
 }
 
 export function entryTitle(entry: EntrySnapshot, eventName?: string): string {
-  if (entry.name.trim()) return entry.name.trim()
   const people = entry.people.join(', ')
   const event = (eventName ?? entry.event).trim() || 'act'
   return people ? `${event} — ${people}` : event
@@ -366,7 +376,16 @@ export function rosterFromEntries(entries: EntrySnapshot[]): string[] {
   )
 }
 
-export type LineupItem = { slotId: string; entry: EntrySnapshot }
+export type LineupItem = {
+  slotId: string
+  entry: EntrySnapshot
+  withPrevious: boolean
+}
+
+/** One moment in the show — one or more acts running at the same time. */
+export type LineupBeat = {
+  items: LineupItem[]
+}
 
 /** Show order resolved to entries; slots whose entry no longer exists are skipped. */
 export function readLineup(session: LiveSession): LineupItem[] {
@@ -379,9 +398,32 @@ export function readLineup(session: LiveSession): LineupItem[] {
   for (const map of session.show.toArray()) {
     const slot = readShowSlot(map)
     const entry = byId.get(slot.entryId)
-    if (entry) out.push({ slotId: slot.id, entry })
+    if (entry) {
+      out.push({
+        slotId: slot.id,
+        entry,
+        withPrevious: slot.withPrevious,
+      })
+    }
   }
   return out
+}
+
+/** Group consecutive `withPrevious` slots into simultaneous beats. */
+export function groupLineupIntoBeats(lineup: LineupItem[]): LineupBeat[] {
+  const beats: LineupBeat[] = []
+  for (const item of lineup) {
+    if (item.withPrevious && beats.length > 0) {
+      beats[beats.length - 1]!.items.push(item)
+    } else {
+      beats.push({ items: [item] })
+    }
+  }
+  return beats
+}
+
+export function readLineupBeats(session: LiveSession): LineupBeat[] {
+  return groupLineupIntoBeats(readLineup(session))
 }
 
 /** Live position clamped to the current lineup length. */

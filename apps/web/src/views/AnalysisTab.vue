@@ -5,13 +5,14 @@ import {
   analyzeShow,
   flattenAndSort,
   getSeverity,
+  mergeConcurrentActs,
   type Conflict,
   type ShowAct,
 } from '@/lib/analysis'
 import {
   entryTitle,
   eventLookup,
-  readLineup,
+  readLineupBeats,
   type LiveSession,
 } from '@/lib/session'
 import {
@@ -42,15 +43,18 @@ const sortOptions = [
 const acts = computed<ShowAct[]>(() => {
   void tick.value
   const events = eventLookup(props.session.events)
-  return readLineup(props.session).map(({ slotId, entry }) => {
-    const event = events.name(entry)
-    return {
-      id: slotId,
-      title: entryTitle(entry, event),
-      event,
-      people: entry.people,
-    }
-  })
+  const beats = readLineupBeats(props.session).map((beat) =>
+    beat.items.map(({ slotId, entry }) => {
+      const event = events.name(entry)
+      return {
+        id: slotId,
+        title: entryTitle(entry, event),
+        event,
+        people: entry.people,
+      }
+    }),
+  )
+  return mergeConcurrentActs(beats)
 })
 
 const analysis = computed(() => analyzeShow(acts.value))
@@ -116,7 +120,9 @@ function getTitle(index: number): string {
 
     <template v-else>
       <div class="toolbar">
-        <p class="muted blurb">Conflicts based on the current show order.</p>
+        <p class="muted blurb">
+          Conflicts based on the current show order. Same-time acts share one spot.
+        </p>
         <SortSelect v-model="sortMode" :options="sortOptions" />
       </div>
 

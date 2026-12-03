@@ -124,7 +124,7 @@ function onKeydown(event: KeyboardEvent) {
     event.preventDefault()
     selectedIndex.value =
       (selectedIndex.value - 1 + matches.value.length) % matches.value.length
-  } else if (open && (event.key === 'Enter' || event.key === 'Tab')) {
+  } else if (open && event.key === 'Tab') {
     event.preventDefault()
     selectSuggestion(matches.value[selectedIndex.value]!)
   } else if (open && event.key === 'Escape') {
@@ -132,7 +132,15 @@ function onKeydown(event: KeyboardEvent) {
     browsingAll.value = false
   } else if (event.key === 'Enter') {
     event.preventDefault()
-    inputRef.value?.blur()
+    commit()
+    showDropdown.value = false
+    browsingAll.value = false
+    const form = inputRef.value?.form
+    if (form) {
+      form.requestSubmit()
+    } else {
+      inputRef.value?.blur()
+    }
   }
 }
 </script>

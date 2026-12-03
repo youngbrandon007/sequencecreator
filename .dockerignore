@@ -7,9 +7,6 @@ apps/server/data/*.db*
 apps/server/.env
 **/.env*
 !**/.env.example
-docs
-src
-public
 coverage
 **/coverage
 .vscode

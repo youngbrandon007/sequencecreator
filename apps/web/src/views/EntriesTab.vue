@@ -73,7 +73,6 @@ const ENTRY_SORT = [
   'event-asc',
   'people-asc',
   'people-count-desc',
-  'title-asc',
 ] as const
 type EntrySort = (typeof ENTRY_SORT)[number]
 
@@ -89,7 +88,6 @@ const sortOptions = [
   { value: 'event-asc', label: 'Event A–Z' },
   { value: 'people-asc', label: 'People A–Z' },
   { value: 'people-count-desc', label: 'Most people' },
-  { value: 'title-asc', label: 'Title A–Z' },
 ]
 
 const tick = useDeepTick(
@@ -111,6 +109,33 @@ function peopleKey(entry: EntrySnapshot): string {
   return entry.people.join(', ')
 }
 
+/** Same event + same people (order-insensitive); empty acts are ignored. */
+function duplicateKey(entry: EntrySnapshot): string | null {
+  if (entry.people.length === 0) return null
+  const event = events.value.resolve(entry)
+  const eventPart = event?.id ?? `name:${nameKey(eventNameOf(entry))}`
+  const peoplePart = entry.people.map(nameKey).sort().join('\0')
+  return `${eventPart}\0${peoplePart}`
+}
+
+const duplicateIds = computed(() => {
+  void tick.value
+  const groups = new Map<string, string[]>()
+  for (const entry of props.session.entries.toArray().map((m) => readEntry(m))) {
+    const key = duplicateKey(entry)
+    if (!key) continue
+    const ids = groups.get(key)
+    if (ids) ids.push(entry.id)
+    else groups.set(key, [entry.id])
+  }
+  const dupes = new Set<string>()
+  for (const ids of groups.values()) {
+    if (ids.length < 2) continue
+    for (const id of ids) dupes.add(id)
+  }
+  return dupes
+})
+
 function compareEntries(a: EntrySnapshot, b: EntrySnapshot): number {
   switch (sortMode.value) {
     case 'event-asc':
@@ -122,13 +147,6 @@ function compareEntries(a: EntrySnapshot, b: EntrySnapshot): number {
         compareNumber(b.people.length, a.people.length) ||
         compareLocale(peopleKey(a), peopleKey(b))
       )
-    case 'title-asc': {
-      const ta = a.name.trim()
-      const tb = b.name.trim()
-      if (!ta && tb) return 1
-      if (ta && !tb) return -1
-      return compareLocale(ta, tb) || compareLocale(eventNameOf(a), eventNameOf(b))
-    }
     default:
       return 0
   }
@@ -223,10 +241,6 @@ function submitDraft() {
   draftPeople.value = []
 }
 
-function updateName(id: string, value: string) {
-  findMapById(props.session.entries, id)?.set('name', value)
-}
-
 function updateEvent(id: string, value: string) {
   setEntriesEvent(props.session, [id], value)
 }
@@ -277,27 +291,30 @@ function loadSampleShow() {
 <template>
   <div class="stack">
     <div class="bar">
-      <div class="switch" role="group" aria-label="Entry layout">
-        <button
-          type="button"
-          class="switch-btn"
-          :class="{ on: mode === 'byEvent' }"
-          @click="setMode('byEvent')"
-        >
-          By event
-        </button>
-        <button
-          type="button"
-          class="switch-btn"
-          :class="{ on: mode === 'list' }"
-          @click="setMode('list')"
-        >
-          Flat list
-        </button>
+      <div class="bar-row">
+        <div class="switch" role="group" aria-label="Entry layout">
+          <button
+            type="button"
+            class="switch-btn"
+            :class="{ on: mode === 'byEvent' }"
+            @click="setMode('byEvent')"
+          >
+            By event
+          </button>
+          <button
+            type="button"
+            class="switch-btn"
+            :class="{ on: mode === 'list' }"
+            @click="setMode('list')"
+          >
+            Flat list
+          </button>
+        </div>
+        <SortSelect v-model="sortMode" :options="sortOptions" />
       </div>
-      <SortSelect v-model="sortMode" :options="sortOptions" />
       <p class="muted blurb">
-        Use commas between people. <kbd>Tab</kbd> autofills a matching name.
+        Use commas between people. <kbd>Tab</kbd> autofills;
+        <kbd>Enter</kbd> adds the entry.
       </p>
     </div>
 
@@ -336,7 +353,6 @@ function loadSampleShow() {
         <div class="thead">
           <span>Event</span>
           <span>People</span>
-          <span class="title-col">Title</span>
           <span class="thr-actions" />
         </div>
         <div
@@ -356,21 +372,24 @@ function loadSampleShow() {
             :roster="roster"
             @update:model-value="updatePeople(entry.id, $event)"
           />
-          <input
-            class="field title-col"
-            :value="entry.name"
-            placeholder="optional title"
-            @input="updateName(entry.id, ($event.target as HTMLInputElement).value)"
-          />
-          <button
-            class="btn btn-ghost danger remove"
-            type="button"
-            aria-label="Remove entry"
-            @click="removeEntry(session, entry.id)"
-          >
-            <span class="remove-x" aria-hidden="true">×</span>
-            <span class="remove-label">Remove</span>
-          </button>
+          <div class="row-actions">
+            <span
+              v-if="duplicateIds.has(entry.id)"
+              class="dup-warn"
+              title="Same event and people as another entry"
+            >
+              Duplicate
+            </span>
+            <button
+              class="btn btn-ghost danger remove"
+              type="button"
+              aria-label="Remove entry"
+              @click="removeEntry(session, entry.id)"
+            >
+              <span class="remove-x" aria-hidden="true">×</span>
+              <span class="remove-label">Remove</span>
+            </button>
+          </div>
         </div>
       </div>
     </div>
@@ -408,21 +427,24 @@ function loadSampleShow() {
               :roster="roster"
               @update:model-value="updatePeople(entry.id, $event)"
             />
-            <input
-              class="field title-col"
-              :value="entry.name"
-              placeholder="optional title"
-              @input="updateName(entry.id, ($event.target as HTMLInputElement).value)"
-            />
-            <button
-              class="btn btn-ghost danger remove"
-              type="button"
-              aria-label="Remove act"
-              @click="removeEntry(session, entry.id)"
-            >
-              <span class="remove-x" aria-hidden="true">×</span>
-              <span class="remove-label">Remove</span>
-            </button>
+            <div class="row-actions">
+              <span
+                v-if="duplicateIds.has(entry.id)"
+                class="dup-warn"
+                title="Same event and people as another entry"
+              >
+                Duplicate
+              </span>
+              <button
+                class="btn btn-ghost danger remove"
+                type="button"
+                aria-label="Remove act"
+                @click="removeEntry(session, entry.id)"
+              >
+                <span class="remove-x" aria-hidden="true">×</span>
+                <span class="remove-label">Remove</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -487,6 +509,11 @@ function loadSampleShow() {
 
 .bar {
   display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.bar-row {
+  display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
@@ -494,7 +521,6 @@ function loadSampleShow() {
 }
 .blurb {
   margin: 0;
-  max-width: 34rem;
   line-height: 1.35;
   font-size: 0.8rem;
 }
@@ -556,8 +582,24 @@ kbd {
 .thr-actions {
   width: 2.5rem;
 }
-.title-col {
-  display: none;
+
+.row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-height: var(--touch);
+}
+
+.dup-warn {
+  flex-shrink: 0;
+  font-size: 0.68rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  color: var(--warn);
+  line-height: 1.1;
+  white-space: nowrap;
 }
 
 .remove {
@@ -566,7 +608,6 @@ kbd {
   min-width: 2.5rem;
   min-height: var(--touch);
   padding: 0;
-  justify-self: end;
 }
 .remove-x {
   font-size: 1.35rem;
@@ -655,7 +696,7 @@ kbd {
   .blurb {
     display: none;
   }
-  .bar {
+  .bar-row {
     justify-content: stretch;
   }
   .switch {
@@ -679,12 +720,6 @@ kbd {
 }
 
 @media (min-width: 700px) {
-  .act {
-    grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) auto;
-  }
-  .act .title-col {
-    display: block;
-  }
   .act .remove {
     width: auto;
     min-width: 0;
@@ -701,11 +736,7 @@ kbd {
 @media (min-width: 900px) {
   .thead,
   .trow {
-    grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) minmax(0, 1.1fr) auto;
-  }
-  .thead .title-col,
-  .trow .title-col {
-    display: block;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr) auto;
   }
   .trow .remove {
     width: auto;

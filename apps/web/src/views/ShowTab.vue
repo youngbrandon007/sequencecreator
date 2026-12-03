@@ -12,12 +12,25 @@ import {
 } from 'vue'
 import SortSelect from '@/components/SortSelect.vue'
 import AppButton from '@/components/ui/AppButton.vue'
+import {
+  mergeConcurrentActs,
+  suggestAllFixesAsync,
+  suggestInsertPositionsAsync,
+  yieldToMain,
+  type FixSuggestion,
+  type PlacementSuggestion,
+  type ShowAct,
+} from '@/lib/analysis'
 import { randomId } from '@/lib/ids'
 import {
   entryTitle,
   getEntryEventName,
+  groupLineupIntoBeats,
   readEntry,
   readShowSlot,
+  setSlotWithPrevious,
+  type EntrySnapshot,
+  type LineupItem,
   type LiveSession,
 } from '@/lib/session'
 import {
@@ -26,7 +39,7 @@ import {
   writeSortPref,
 } from '@/lib/sort-pref'
 
-const UNUSED_SORT = ['added', 'event-asc', 'title-asc', 'people-asc'] as const
+const UNUSED_SORT = ['added', 'event-asc', 'people-asc'] as const
 type UnusedSort = (typeof UNUSED_SORT)[number]
 
 const props = defineProps<{ session: LiveSession }>()
@@ -34,15 +47,16 @@ const props = defineProps<{ session: LiveSession }>()
 const tick = shallowRef(0)
 const eventsTick = shallowRef(0)
 const unusedSort = ref<UnusedSort>(readSortPref('showUnusedSort', 'added', UNUSED_SORT))
+const showSuggestions = ref(readSortPref('showSuggestions', 'on', ['on', 'off'] as const) === 'on')
 const unusedEl = ref<HTMLElement | null>(null)
 const showEl = ref<HTMLElement | null>(null)
 
 watch(unusedSort, (value) => writeSortPref('showUnusedSort', value))
+watch(showSuggestions, (value) => writeSortPref('showSuggestions', value ? 'on' : 'off'))
 
 const unusedSortOptions = [
   { value: 'added', label: 'Added order' },
   { value: 'event-asc', label: 'Event A–Z' },
-  { value: 'title-asc', label: 'Title A–Z' },
   { value: 'people-asc', label: 'People A–Z' },
 ]
 let unusedSortable: Sortable | null = null
@@ -98,14 +112,12 @@ const unused = computed(() => {
       case 'event-asc':
         return (
           compareLocale(getEventName(a), getEventName(b)) ||
-          compareLocale(entryTitle(a), entryTitle(b))
+          compareLocale(a.people.join(', '), b.people.join(', '))
         )
-      case 'title-asc':
-        return compareLocale(entryTitle(a), entryTitle(b))
       case 'people-asc':
         return (
           compareLocale(a.people.join(', '), b.people.join(', ')) ||
-          compareLocale(entryTitle(a), entryTitle(b))
+          compareLocale(getEventName(a), getEventName(b))
         )
       default:
         return 0
@@ -113,15 +125,144 @@ const unused = computed(() => {
   })
 })
 
-const orderedShow = computed(() =>
+const orderedShow = computed((): LineupItem[] =>
   showSlots.value
     .map((slot) => {
       const entry = entryById.value.get(slot.entryId)
       if (!entry) return null
-      return { slotId: slot.id, entry }
+      return {
+        slotId: slot.id,
+        entry,
+        withPrevious: slot.withPrevious,
+      }
     })
-    .filter(Boolean) as { slotId: string; entry: ReturnType<typeof readEntry> }[],
+    .filter(Boolean) as LineupItem[],
 )
+
+const showBeats = computed(() => groupLineupIntoBeats(orderedShow.value))
+
+function toShowAct(entry: EntrySnapshot): ShowAct {
+  return {
+    id: entry.id,
+    title: entryTitle(entry),
+    event: getEventName(entry),
+    people: entry.people,
+  }
+}
+
+function analysisActs(): ShowAct[] {
+  return mergeConcurrentActs(
+    showBeats.value.map((beat) => beat.items.map((item) => toShowAct(item.entry))),
+  )
+}
+
+function beatIndexForSlot(slotId: string): number {
+  return showBeats.value.findIndex((beat) =>
+    beat.items.some((item) => item.slotId === slotId),
+  )
+}
+
+const suggestions = shallowRef(new Map<string, PlacementSuggestion>())
+const fixSuggestions = shallowRef(new Map<string, FixSuggestion>())
+const suggestionsPending = ref(false)
+
+let suggestAbort: AbortController | null = null
+let suggestTimer: ReturnType<typeof setTimeout> | null = null
+let lastSuggestKey = ''
+
+function suggestFingerprint(): string {
+  const acts = analysisActs()
+  const showPart = acts
+    .map((a) => `${a.id}\t${a.event}\t${a.people.join(',')}`)
+    .join('|')
+  const unusedPart = unused.value
+    .map((e) => `${e.id}\t${getEventName(e)}\t${e.people.join(',')}`)
+    .join('|')
+  return `${showSuggestions.value ? '1' : '0'}#${showPart}#${unusedPart}`
+}
+
+function clearSuggestions() {
+  suggestions.value = new Map()
+  fixSuggestions.value = new Map()
+  suggestionsPending.value = false
+}
+
+async function runSuggestions(signal: AbortSignal) {
+  if (!showSuggestions.value) {
+    clearSuggestions()
+    return
+  }
+  // Hide previous results until both insert + fix passes finish.
+  suggestions.value = new Map()
+  fixSuggestions.value = new Map()
+  suggestionsPending.value = true
+  // Let the Show tab paint before the first heavy chunk.
+  await yieldToMain()
+  if (signal.aborted) return
+
+  const acts = analysisActs()
+  const beats = showBeats.value
+  const unusedCandidates = unused.value.map((entry) => ({
+    id: entry.id,
+    act: toShowAct(entry),
+  }))
+
+  const insertMap = await suggestInsertPositionsAsync(acts, unusedCandidates, {
+    signal,
+    chunkSize: 4,
+  })
+  if (signal.aborted) return
+
+  const byIndex = await suggestAllFixesAsync(acts, { signal, chunkSize: 2 })
+  if (signal.aborted) return
+
+  const fixMap = new Map<string, FixSuggestion>()
+  for (const [index, suggestion] of byIndex) {
+    const lead = beats[index]?.items[0]
+    if (lead) fixMap.set(lead.slotId, suggestion)
+  }
+
+  if (signal.aborted) return
+  suggestions.value = insertMap
+  fixSuggestions.value = fixMap
+  suggestionsPending.value = false
+}
+
+function scheduleSuggestions() {
+  const key = suggestFingerprint()
+  if (suggestTimer != null) clearTimeout(suggestTimer)
+  suggestAbort?.abort()
+  suggestAbort = null
+
+  if (!showSuggestions.value) {
+    lastSuggestKey = key
+    clearSuggestions()
+    return
+  }
+
+  if (key === lastSuggestKey) return
+  lastSuggestKey = key
+
+  // Drop stale icons immediately; show again only when the full batch is ready.
+  suggestions.value = new Map()
+  fixSuggestions.value = new Map()
+  suggestionsPending.value = true
+
+  suggestTimer = setTimeout(() => {
+    suggestTimer = null
+    const ac = new AbortController()
+    suggestAbort = ac
+    void runSuggestions(ac.signal).catch((err: unknown) => {
+      if (err instanceof Error && err.name === 'AbortError') return
+      lastSuggestKey = ''
+      suggestionsPending.value = false
+    })
+  }, 80)
+}
+
+watch([tick, eventsTick, unusedSort, showSuggestions], () => {
+  scheduleSuggestions()
+})
 
 onMounted(() => {
   entriesObserver = () => bump()
@@ -133,9 +274,12 @@ onMounted(() => {
   bump()
   bumpEvents()
   void nextTick(setupSortables)
+  scheduleSuggestions()
 })
 
 onUnmounted(() => {
+  if (suggestTimer != null) clearTimeout(suggestTimer)
+  suggestAbort?.abort()
   if (entriesObserver) props.session.entries.unobserveDeep(entriesObserver)
   if (showObserver) props.session.show.unobserveDeep(showObserver)
   if (eventsObserver) props.session.events.unobserveDeep(eventsObserver)
@@ -151,11 +295,13 @@ function revertDom(evt: Sortable.SortableEvent) {
   from.insertBefore(item, oldIndex == null ? null : from.children[oldIndex] ?? null)
 }
 
-function nextSlotId(item: HTMLElement): string | null {
+function nextBeatLeadSlotId(item: HTMLElement): string | null {
   let el = item.nextElementSibling
   while (el) {
-    const id = el.getAttribute('data-slot-id')
-    if (id) return id
+    if (el.classList.contains('beat')) {
+      const id = el.getAttribute('data-slot-id')
+      if (id) return id
+    }
     el = el.nextElementSibling
   }
   return null
@@ -164,11 +310,10 @@ function nextSlotId(item: HTMLElement): string | null {
 function setupSortables() {
   if (!unusedEl.value || !showEl.value) return
 
-  const common: Sortable.Options = {
+  const dragCommon: Sortable.Options = {
     group: 'show-board',
     animation: 150,
     handle: '.handle',
-    draggable: '.card',
     forceFallback: true,
     delay: 100,
     delayOnTouchOnly: true,
@@ -186,27 +331,38 @@ function setupSortables() {
   }
 
   unusedSortable = Sortable.create(unusedEl.value, {
-    ...common,
+    ...dragCommon,
+    draggable: '.card',
     onAdd: (evt) => {
       const slotId = evt.item.getAttribute('data-slot-id')
       revertDom(evt)
-      if (slotId) removeSlotById(slotId)
+      // Beats dragged here remove the whole same-time group.
+      if (slotId) removeBeatByLeadSlot(slotId)
     },
   })
 
   showSortable = Sortable.create(showEl.value, {
-    ...common,
+    ...dragCommon,
+    draggable: '.beat',
+    filter: '.join-gap, .tool, .rail, .empty',
     onAdd: (evt) => {
       const entryId = evt.item.getAttribute('data-entry-id')
-      const beforeSlotId = nextSlotId(evt.item)
+      const beforeSlotId = nextBeatLeadSlotId(evt.item)
       revertDom(evt)
       if (entryId) addEntryToShow(entryId, beforeSlotId)
     },
     onUpdate: (evt) => {
       const slotId = evt.item.getAttribute('data-slot-id')
-      const beforeSlotId = nextSlotId(evt.item)
+      const to = [...evt.from.querySelectorAll(':scope > .beat')].indexOf(
+        evt.item as HTMLElement,
+      )
       revertDom(evt)
-      if (slotId) moveSlot(slotId, beforeSlotId)
+      if (!slotId || to < 0) return
+      const from = showBeats.value.findIndex(
+        (beat) => beat.items[0]?.slotId === slotId,
+      )
+      if (from < 0 || from === to) return
+      moveBeat(from, to)
     },
   })
 }
@@ -219,10 +375,15 @@ function slotIndex(slotId: string): number {
   return -1
 }
 
-function newSlot(entryId: string, id = randomId()): Y.Map<unknown> {
+function newSlot(
+  entryId: string,
+  id = randomId(),
+  withPrevious = false,
+): Y.Map<unknown> {
   const map = new Y.Map<unknown>()
   map.set('id', id)
   map.set('entryId', entryId)
+  map.set('withPrevious', withPrevious)
   return map
 }
 
@@ -241,21 +402,64 @@ function addEntryToShow(entryId: string, beforeSlotId: string | null = null) {
 function removeSlotById(slotId: string) {
   props.session.doc.transact(() => {
     const index = slotIndex(slotId)
-    if (index !== -1) props.session.show.delete(index, 1)
+    if (index === -1) return
+    const removed = readShowSlot(props.session.show.get(index) as Y.Map<unknown>)
+    const nextMap =
+      index + 1 < props.session.show.length
+        ? (props.session.show.get(index + 1) as Y.Map<unknown>)
+        : null
+    const next = nextMap ? readShowSlot(nextMap) : null
+    props.session.show.delete(index, 1)
+    // If we removed a beat leader, the follower becomes the new leader.
+    if (!removed.withPrevious && next?.withPrevious && nextMap) {
+      setSlotWithPrevious(nextMap, false)
+    }
   })
 }
 
-function moveSlot(slotId: string, beforeSlotId: string | null) {
-  if (slotId === beforeSlotId) return
+/** Remove every act in the same-time group that starts at this lead slot. */
+function removeBeatByLeadSlot(leadSlotId: string) {
+  const beatIndex = beatIndexForSlot(leadSlotId)
+  if (beatIndex === -1) {
+    removeSlotById(leadSlotId)
+    return
+  }
+  removeBeat(beatIndex)
+}
+
+function removeBeat(beatIndex: number) {
+  const beat = showBeats.value[beatIndex]
+  if (!beat?.items.length) return
+  const start = slotIndex(beat.items[0]!.slotId)
+  if (start === -1) return
+  const count = beat.items.length
   props.session.doc.transact(() => {
-    const from = slotIndex(slotId)
-    if (from === -1) return
-    const map = props.session.show.get(from) as Y.Map<unknown>
-    const entryId = String(map.get('entryId') ?? '')
-    props.session.show.delete(from, 1)
-    const before = beforeSlotId ? slotIndex(beforeSlotId) : -1
-    const to = before === -1 ? props.session.show.length : before
-    props.session.show.insert(to, [newSlot(entryId, slotId)])
+    props.session.show.delete(start, count)
+    // The following beat must not stay marked as continuing this one.
+    if (start < props.session.show.length) {
+      const map = props.session.show.get(start) as Y.Map<unknown>
+      if (readShowSlot(map).withPrevious) setSlotWithPrevious(map, false)
+    }
+  })
+}
+
+/** Run this act at the same time as the one above it. */
+function joinWithPrevious(slotId: string) {
+  props.session.doc.transact(() => {
+    const index = slotIndex(slotId)
+    if (index <= 0) return
+    const map = props.session.show.get(index) as Y.Map<unknown>
+    setSlotWithPrevious(map, true)
+  })
+}
+
+/** Split this act onto its own beat (followers stay grouped under it). */
+function splitFromPrevious(slotId: string) {
+  props.session.doc.transact(() => {
+    const index = slotIndex(slotId)
+    if (index <= 0) return
+    const map = props.session.show.get(index) as Y.Map<unknown>
+    setSlotWithPrevious(map, false)
   })
 }
 
@@ -275,8 +479,134 @@ function clearShow() {
   })
 }
 
-function addTap(entryId: string) {
+function addToEnd(entryId: string) {
   addEntryToShow(entryId)
+}
+
+function addToStart(entryId: string) {
+  const beforeSlotId = orderedShow.value[0]?.slotId ?? null
+  addEntryToShow(entryId, beforeSlotId)
+}
+
+function suggestionFor(entryId: string) {
+  return suggestions.value.get(entryId) ?? null
+}
+
+function fixSuggestionFor(slotId: string) {
+  return fixSuggestions.value.get(slotId) ?? null
+}
+
+function fixSpot(slotId: string): number | null {
+  return fixSuggestionFor(slotId)?.spot ?? null
+}
+
+function fixIsSwap(slotId: string): boolean {
+  return fixSuggestionFor(slotId)?.kind === 'swap'
+}
+
+function fixIsMove(slotId: string): boolean {
+  return fixSuggestionFor(slotId)?.kind === 'move'
+}
+
+function fixMoveIndex(slotId: string): number | null {
+  const suggestion = fixSuggestionFor(slotId)
+  return suggestion?.kind === 'move' ? suggestion.index : null
+}
+
+/** Suggested "after N" for unused adds (null when start — use the start button). */
+function addAfterNumber(entryId: string): number | null {
+  const suggestion = suggestionFor(entryId)
+  if (!suggestion || suggestion.index === 0) return null
+  return suggestion.index
+}
+
+/** Current beat number of the act you'd land after (null = start/end). */
+function moveAfterNumber(slotId: string): number | null {
+  const suggestion = fixSuggestionFor(slotId)
+  if (!suggestion || suggestion.kind !== 'move' || suggestion.index === 0) return null
+  const fromBeat = beatIndexForSlot(slotId)
+  if (fromBeat === -1) return null
+  if (suggestion.index >= showBeats.value.length - 1) return null
+  const prevInWithout = suggestion.index - 1
+  const originalIndex = prevInWithout < fromBeat ? prevInWithout : prevInWithout + 1
+  return originalIndex + 1
+}
+
+function moveIsToEnd(slotId: string): boolean {
+  const suggestion = fixSuggestionFor(slotId)
+  if (!suggestion || suggestion.kind !== 'move') return false
+  return suggestion.index >= showBeats.value.length - 1
+}
+
+function addAtSuggested(entryId: string) {
+  const suggestion = suggestionFor(entryId)
+  if (!suggestion) {
+    addEntryToShow(entryId)
+    return
+  }
+  const beforeSlotId = showBeats.value[suggestion.index]?.items[0]?.slotId ?? null
+  addEntryToShow(entryId, beforeSlotId)
+}
+
+function rewriteShowFromBeats(
+  beats: { slotId: string; entryId: string }[][],
+) {
+  if (props.session.show.length) {
+    props.session.show.delete(0, props.session.show.length)
+  }
+  const maps: Y.Map<unknown>[] = []
+  for (const beat of beats) {
+    beat.forEach((item, i) => {
+      maps.push(newSlot(item.entryId, item.slotId, i > 0))
+    })
+  }
+  if (maps.length) props.session.show.insert(0, maps)
+}
+
+function currentBeatPlan(): { slotId: string; entryId: string }[][] {
+  return showBeats.value.map((beat) =>
+    beat.items.map((item) => ({
+      slotId: item.slotId,
+      entryId: item.entry.id,
+    })),
+  )
+}
+
+function moveBeat(fromBeat: number, toBeat: number) {
+  props.session.doc.transact(() => {
+    const plan = currentBeatPlan()
+    if (fromBeat < 0 || fromBeat >= plan.length) return
+    const [block] = plan.splice(fromBeat, 1)
+    if (!block) return
+    // toBeat is the insert index in the lineup-without-this-beat (suggestion index).
+    const at = Math.max(0, Math.min(toBeat, plan.length))
+    plan.splice(at, 0, block)
+    rewriteShowFromBeats(plan)
+  })
+}
+
+function swapBeats(a: number, b: number) {
+  if (a === b) return
+  props.session.doc.transact(() => {
+    const plan = currentBeatPlan()
+    if (a < 0 || b < 0 || a >= plan.length || b >= plan.length) return
+    const tmp = plan[a]!
+    plan[a] = plan[b]!
+    plan[b] = tmp
+    rewriteShowFromBeats(plan)
+  })
+}
+
+function applyFixSuggestion(slotId: string) {
+  const suggestion = fixSuggestionFor(slotId)
+  if (!suggestion) return
+  const fromBeat = beatIndexForSlot(slotId)
+  if (fromBeat === -1) return
+  if (suggestion.kind === 'swap') {
+    swapBeats(fromBeat, suggestion.withIndex)
+    return
+  }
+  moveBeat(fromBeat, suggestion.index)
 }
 </script>
 
@@ -284,10 +614,21 @@ function addTap(entryId: string) {
   <div class="stack">
     <div class="row bar">
       <p class="muted blurb">
-        Drag unused acts into the show order using the ⋮⋮ handle, or use
-        <strong>Add</strong> / <strong>Remove</strong> buttons.
+        Drag with ⋮⋮, or use
+        <strong>↥</strong> start / <strong>↧</strong> end.
+        <strong>⨝</strong> runs an act at the same time as the one above
+        (<strong>⟕</strong> splits it back out).
+        <strong>↳#</strong> / <strong>⇄#</strong> appear when a move or swap
+        spaces people and events better without new back-to-backs.
       </p>
-      <div class="row">
+      <div class="row bar-actions">
+        <label class="suggest-toggle">
+          <input v-model="showSuggestions" type="checkbox" />
+          Suggestions
+          <span v-if="suggestionsPending" class="suggest-pending" aria-live="polite"
+            >…</span
+          >
+        </label>
         <AppButton variant="secondary" :disabled="!unused.length" @click="addAllUnused">
           Add all
         </AppButton>
@@ -318,44 +659,177 @@ function addTap(entryId: string) {
                 <span v-if="entry.people.length"> · {{ entry.people.join(', ') }}</span>
               </p>
             </div>
-            <button class="btn btn-secondary" type="button" @click="addTap(entry.id)">
-              Add
-            </button>
+            <div
+              class="rail add-rail"
+              :class="{ 'with-suggest': showSuggestions }"
+            >
+              <button
+                class="tool"
+                :class="{
+                  suggest: showSuggestions && suggestionFor(entry.id)?.index === 0,
+                }"
+                type="button"
+                title="Add at start"
+                aria-label="Add at start"
+                @click="addToStart(entry.id)"
+              >
+                <span class="glyph" aria-hidden="true">↥</span>
+              </button>
+              <button
+                v-if="showSuggestions && !suggestionsPending"
+                class="tool suggest"
+                type="button"
+                :disabled="addAfterNumber(entry.id) == null"
+                :title="
+                  addAfterNumber(entry.id) != null
+                    ? `Add after ${addAfterNumber(entry.id)}`
+                    : 'No better mid-show spot'
+                "
+                :aria-label="
+                  addAfterNumber(entry.id) != null
+                    ? `Add after ${addAfterNumber(entry.id)}`
+                    : 'No suggested spot'
+                "
+                @click="addAtSuggested(entry.id)"
+              >
+                <span class="glyph" aria-hidden="true">↳</span>
+                <span class="spot">{{ addAfterNumber(entry.id) ?? '–' }}</span>
+              </button>
+              <button
+                class="tool"
+                type="button"
+                title="Add to end"
+                aria-label="Add to end"
+                @click="addToEnd(entry.id)"
+              >
+                <span class="glyph" aria-hidden="true">↧</span>
+              </button>
+            </div>
           </article>
           <p v-if="!unused.length" class="muted empty">All acts are in the show.</p>
         </div>
       </section>
 
       <section class="panel column">
-        <h3>Show order ({{ orderedShow.length }})</h3>
+        <h3>Show order ({{ showBeats.length }})</h3>
         <div ref="showEl" class="list">
-          <article
-            v-for="(item, index) in orderedShow"
-            :key="item.slotId"
-            class="card"
-            :data-entry-id="item.entry.id"
-            :data-slot-id="item.slotId"
-          >
-            <button class="handle" type="button" aria-label="Drag">⋮⋮</button>
-            <div class="num">{{ index + 1 }}</div>
-            <div class="body">
-              <strong>{{ entryTitle(item.entry) }}</strong>
-              <p class="muted meta">
-                {{ getEventName(item.entry) }}
-                <span v-if="item.entry.people.length">
-                  · {{ item.entry.people.join(', ') }}
-                </span>
-              </p>
-            </div>
-            <button
-              class="btn btn-ghost danger"
-              type="button"
-              @click="removeSlotById(item.slotId)"
+          <template v-for="(beat, beatIndex) in showBeats" :key="beat.items[0]!.slotId">
+            <div
+              v-if="beatIndex > 0 && beat.items.length === 1"
+              class="join-gap"
             >
-              Remove
-            </button>
-          </article>
-          <p v-if="!orderedShow.length" class="muted empty">
+              <div class="rail show-rail">
+                <span class="rail-slot" aria-hidden="true" />
+                <button
+                  class="tool join-btn"
+                  type="button"
+                  title="Same time as the spot above"
+                  aria-label="Same time as the spot above"
+                  @click="joinWithPrevious(beat.items[0]!.slotId)"
+                >
+                  <span class="glyph" aria-hidden="true">⨝</span>
+                </button>
+                <span class="rail-slot" aria-hidden="true" />
+              </div>
+            </div>
+            <article
+              class="beat"
+              :class="{ multi: beat.items.length > 1 }"
+              :data-slot-id="beat.items[0]!.slotId"
+            >
+              <button class="handle" type="button" aria-label="Drag spot">⋮⋮</button>
+              <div class="num">{{ beatIndex + 1 }}</div>
+              <div class="beat-acts">
+                <template
+                  v-for="(item, rowIndex) in beat.items"
+                  :key="item.slotId"
+                >
+                  <button
+                    v-if="rowIndex > 0"
+                    class="tool split-btn"
+                    type="button"
+                    title="Give this act its own number"
+                    aria-label="Give this act its own number"
+                    @click="splitFromPrevious(item.slotId)"
+                  >
+                    <span class="glyph" aria-hidden="true">⟕</span>
+                  </button>
+                  <div class="beat-act">
+                    <strong>{{ entryTitle(item.entry, getEventName(item.entry)) }}</strong>
+                  </div>
+                </template>
+              </div>
+              <div class="rail show-rail">
+                <div class="rail-slot">
+                  <template
+                    v-if="
+                      showSuggestions &&
+                      !suggestionsPending &&
+                      beat.items.length === 1
+                    "
+                  >
+                    <button
+                      v-if="fixIsSwap(beat.items[0]!.slotId)"
+                      class="tool suggest"
+                      type="button"
+                      :title="`Swap with ${fixSpot(beat.items[0]!.slotId)}`"
+                      :aria-label="`Swap with spot ${fixSpot(beat.items[0]!.slotId)}`"
+                      @click="applyFixSuggestion(beat.items[0]!.slotId)"
+                    >
+                      <span class="glyph" aria-hidden="true">⇄</span>
+                      <span class="spot">{{ fixSpot(beat.items[0]!.slotId) }}</span>
+                    </button>
+                    <button
+                      v-else-if="fixIsMove(beat.items[0]!.slotId)"
+                      class="tool suggest"
+                      type="button"
+                      :title="
+                        fixMoveIndex(beat.items[0]!.slotId) === 0
+                          ? 'Move to start'
+                          : moveIsToEnd(beat.items[0]!.slotId)
+                            ? 'Move to end'
+                            : `Move after ${moveAfterNumber(beat.items[0]!.slotId)}`
+                      "
+                      :aria-label="
+                        fixMoveIndex(beat.items[0]!.slotId) === 0
+                          ? 'Move to start'
+                          : moveIsToEnd(beat.items[0]!.slotId)
+                            ? 'Move to end'
+                            : `Move after ${moveAfterNumber(beat.items[0]!.slotId)}`
+                      "
+                      @click="applyFixSuggestion(beat.items[0]!.slotId)"
+                    >
+                      <template v-if="fixMoveIndex(beat.items[0]!.slotId) === 0">
+                        <span class="glyph" aria-hidden="true">↥</span>
+                      </template>
+                      <template v-else-if="moveIsToEnd(beat.items[0]!.slotId)">
+                        <span class="glyph" aria-hidden="true">↧</span>
+                      </template>
+                      <template v-else>
+                        <span class="glyph" aria-hidden="true">↳</span>
+                        <span class="spot">{{
+                          moveAfterNumber(beat.items[0]!.slotId)
+                        }}</span>
+                      </template>
+                    </button>
+                  </template>
+                </div>
+                <div class="rail-slot" aria-hidden="true" />
+                <div class="rail-slot">
+                  <button
+                    class="tool danger"
+                    type="button"
+                    title="Remove spot"
+                    aria-label="Remove spot from show"
+                    @click="removeBeat(beatIndex)"
+                  >
+                    <span class="glyph" aria-hidden="true">×</span>
+                  </button>
+                </div>
+              </div>
+            </article>
+          </template>
+          <p v-if="!showBeats.length" class="muted empty">
             Drag acts here to build the lineup.
           </p>
         </div>
@@ -369,6 +843,28 @@ function addTap(entryId: string) {
   justify-content: space-between;
   align-items: flex-start;
   gap: 6px;
+}
+.bar-actions {
+  align-items: center;
+}
+.suggest-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--muted);
+  user-select: none;
+  white-space: nowrap;
+}
+.suggest-toggle input {
+  width: 1rem;
+  height: 1rem;
+  accent-color: var(--accent);
+}
+.suggest-pending {
+  color: var(--muted);
+  font-weight: 500;
 }
 .blurb {
   margin: 0;
@@ -406,6 +902,11 @@ function addTap(entryId: string) {
   margin-bottom: 8px;
 }
 .list {
+  --tool: 1.85rem;
+  --tool-gap: 3px;
+  --rail-show: calc(3 * var(--tool) + 2 * var(--tool-gap));
+  --rail-add: calc(2 * var(--tool) + var(--tool-gap));
+  --rail-add-suggest: calc(3 * var(--tool) + 2 * var(--tool-gap));
   display: flex;
   flex-direction: column;
   min-height: 80px;
@@ -413,26 +914,157 @@ function addTap(entryId: string) {
   border-radius: var(--radius);
   overflow: hidden;
 }
-.card {
+.card,
+.beat {
   display: grid;
-  grid-template-columns: auto auto 1fr auto;
+  grid-template-columns: 1.5rem 1.35rem minmax(0, 1fr) var(--rail-show);
   gap: 6px;
   align-items: center;
-  padding: 4px 8px;
-  min-height: var(--touch);
+  padding: 5px 8px;
+  min-height: calc(var(--tool) + 10px);
   background: var(--bg);
 }
-.card + .card {
+.card {
+  grid-template-columns: 1.5rem minmax(0, 1fr) var(--rail-add);
+}
+.card:has(.add-rail.with-suggest) {
+  grid-template-columns: 1.5rem minmax(0, 1fr) var(--rail-add-suggest);
+}
+.card + .card,
+.beat + .beat {
   border-top: 1px solid var(--line);
+}
+.rail {
+  display: grid;
+  gap: var(--tool-gap);
+  align-items: center;
+  justify-items: center;
+}
+.show-rail {
+  width: var(--rail-show);
+  grid-template-columns: repeat(3, var(--tool));
+}
+.add-rail {
+  width: var(--rail-add);
+  grid-template-columns: repeat(2, var(--tool));
+}
+.add-rail.with-suggest {
+  width: var(--rail-add-suggest);
+  grid-template-columns: repeat(3, var(--tool));
+}
+.rail-slot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--tool);
+  height: var(--tool);
+}
+.join-gap {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  box-sizing: border-box;
+  height: 0;
+  padding: 0 8px;
+  border-top: 1px solid var(--line);
+  overflow: visible;
+}
+.join-gap .join-btn {
+  background: var(--bg);
+  box-shadow: 0 0 0 1px var(--line);
+}
+.beat-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  min-width: 0;
+  gap: 6px;
+}
+.beat-act {
+  flex: 1 1 7.5rem;
+  min-width: 0;
+}
+.beat-act strong {
+  font-size: 0.9rem;
+  font-weight: 600;
+  line-height: 1.25;
+}
+.tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  box-sizing: border-box;
+  width: var(--tool);
+  min-width: var(--tool);
+  height: var(--tool);
+  min-height: var(--tool);
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 0.8rem;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+}
+.tool:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 35%, var(--line));
+}
+.tool.suggest:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--line));
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.tool:disabled {
+  color: var(--muted);
+  border-color: var(--line);
+  background: transparent;
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.tool.danger {
+  color: var(--bad);
+  border-color: transparent;
+  background: transparent;
+}
+.tool.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--bad) 12%, transparent);
+  border-color: color-mix(in srgb, var(--bad) 25%, transparent);
+}
+.tool.split-btn {
+  opacity: 0.85;
+}
+.tool.split-btn:hover {
+  opacity: 1;
+}
+.tool .glyph {
+  font-size: 1.05em;
+  line-height: 1;
+}
+.tool .spot {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.78em;
+  font-weight: 700;
+  color: inherit;
+  min-width: 0.7em;
+  text-align: center;
 }
 .handle {
   border: 0;
   background: transparent;
   color: var(--muted);
   cursor: grab;
-  min-width: 28px;
-  min-height: var(--touch);
-  font-size: 0.85rem;
+  width: 1.5rem;
+  min-width: 1.5rem;
+  height: var(--tool);
+  min-height: var(--tool);
+  padding: 0;
+  font-size: 0.8rem;
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
@@ -440,8 +1072,9 @@ function addTap(entryId: string) {
 .num {
   font-family: var(--font-mono);
   color: var(--muted);
-  width: 1.4rem;
-  font-size: 0.8rem;
+  width: 1.35rem;
+  font-size: 0.78rem;
+  text-align: center;
 }
 .body {
   min-width: 0;

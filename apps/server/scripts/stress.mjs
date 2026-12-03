@@ -390,7 +390,7 @@ class SimClient {
     if (this.typed.length >= 16) this.typed = '';
     else if (this.typed && Math.random() < 0.1) this.typed = this.typed.slice(0, -1);
     else this.typed += LETTERS[randInt(LETTERS.length)];
-    map.set('name', `${this.typed} ${this.stamp()}`);
+    map.set('event', `${this.typed} ${this.stamp()}`);
     this.measurable++;
   }
 
@@ -474,11 +474,10 @@ function randomId() {
   return Math.random().toString(36).slice(2, 12);
 }
 
-function newEntry(name, people = []) {
+function newEntry(_label, people = []) {
   const map = new Y.Map();
   const id = randomId();
   map.set('id', id);
-  map.set('name', name);
   map.set('event', 'Singles');
   map.set('eventId', '');
   map.set('percentage', '');

@@ -1,11 +1,12 @@
 import { splitPeople } from './people'
 
 export type ActRow = {
-  title: string
   event: string
   people: string[]
   percentage: string
   line: number
+  /** Show lineup only: runs at the same time as the previous line. */
+  withPrevious?: boolean
 }
 
 export type ParseResult<T> = { ok: true; value: T } | { ok: false; error: string }
@@ -16,13 +17,12 @@ export type SessionBackup = {
   events: { id: string; name: string }[]
   entries: {
     id: string
-    name: string
     event: string
     eventId: string
     people: string[]
     percentage: string
   }[]
-  show: { id: string; entryId: string }[]
+  show: { id: string; entryId: string; withPrevious?: boolean }[]
   livePosition: number
 }
 
@@ -140,13 +140,20 @@ function looksLikeCsvHeader(text: string, columns: string[]): boolean {
   return columns.every((column, index) => cells[index] === column)
 }
 
-/** `Title | Event — person, person`, or just `Event — person, person`. */
+/**
+ * `Event — person, person`, optional leading `＆ ` / `& ` / `+ ` for same-time
+ * as the previous show line, or legacy `Title | Event — people` (title ignored).
+ */
 export function parseActLine(raw: string, line: number): ParseResult<ActRow> {
   let rest = raw.trim()
-  let title = ''
+  let withPrevious = false
+  const concurrent = rest.match(/^[＆&+]\s+/)
+  if (concurrent) {
+    withPrevious = true
+    rest = rest.slice(concurrent[0].length).trim()
+  }
   const pipe = rest.indexOf(' | ')
   if (pipe !== -1) {
-    title = rest.slice(0, pipe).trim()
     rest = rest.slice(pipe + 3).trim()
   }
   const dash = rest.match(/^\s*[—–-]\s/) ?? rest.match(/\s[—–-]\s/)
@@ -159,13 +166,28 @@ export function parseActLine(raw: string, line: number): ParseResult<ActRow> {
   if (!event) return fail(`Line ${line} has no event.`)
   return {
     ok: true,
-    value: { title, event, people: splitPeople(peopleRaw), percentage: '', line },
+    value: {
+      event,
+      people: splitPeople(peopleRaw),
+      percentage: '',
+      line,
+      ...(withPrevious ? { withPrevious: true } : {}),
+    },
   }
+}
+
+function togetherFlag(raw: string): boolean {
+  return /^(1|true|yes|y)$/i.test(raw.trim())
 }
 
 function actsFromCsv(
   text: string,
-  columns: { title: number; event: number; people: number; percentage: number },
+  columns: {
+    event: number
+    people: number
+    percentage: number
+    together?: number
+  },
   header: string[],
 ): ParseResult<ActRow[]> {
   const rows = parseCsv(text)
@@ -177,27 +199,55 @@ function actsFromCsv(
     const cells = rows[i]!
     const event = cells[columns.event]?.trim() ?? ''
     if (!event) return fail(`Line ${i + 1} has no event.`)
-    const percentage = (cells[columns.percentage] ?? '').trim().replace(/%$/, '').trim()
+    const percentage =
+      columns.percentage >= 0
+        ? (cells[columns.percentage] ?? '').trim().replace(/%$/, '').trim()
+        : ''
+    const withPrevious =
+      columns.together != null &&
+      togetherFlag(cells[columns.together] ?? '')
     acts.push({
-      title: cells[columns.title]?.trim() ?? '',
       event,
       people: splitPeople(cells[columns.people] ?? ''),
       percentage,
       line: i + 1,
+      ...(withPrevious ? { withPrevious: true } : {}),
     })
   }
   return { ok: true, value: acts }
 }
 
+function isShowCsv(text: string): boolean {
+  return (
+    looksLikeCsvHeader(text, ['order', 'event', 'people']) ||
+    looksLikeCsvHeader(text, ['order', 'event', 'people', 'together']) ||
+    looksLikeCsvHeader(text, ['order', 'title', 'event', 'people'])
+  )
+}
+
+function isEntriesCsv(text: string): boolean {
+  return (
+    looksLikeCsvHeader(text, ['event', 'people']) ||
+    looksLikeCsvHeader(text, ['title', 'event', 'people'])
+  )
+}
+
 export function parseEntries(text: string, source: 'paste' | 'file'): ParseResult<ActRow[]> {
-  if (looksLikeCsvHeader(text, ['order', 'title', 'event', 'people'])) {
+  if (isShowCsv(text)) {
     return fail('This looks like a show file. Use it on the Show page.')
   }
-  if (source === 'file' || looksLikeCsvHeader(text, ['title', 'event', 'people'])) {
+  if (source === 'file' || isEntriesCsv(text)) {
+    if (looksLikeCsvHeader(text, ['title', 'event', 'people'])) {
+      return actsFromCsv(
+        text,
+        { event: 1, people: 2, percentage: 3 },
+        ['title', 'event', 'people'],
+      )
+    }
     return actsFromCsv(
       text,
-      { title: 0, event: 1, people: 2, percentage: 3 },
-      ['title', 'event', 'people'],
+      { event: 0, people: 1, percentage: 2 },
+      ['event', 'people'],
     )
   }
   const acts: ActRow[] = []
@@ -211,14 +261,28 @@ export function parseEntries(text: string, source: 'paste' | 'file'): ParseResul
 }
 
 export function parseShow(text: string, source: 'paste' | 'file'): ParseResult<ActRow[]> {
-  if (looksLikeCsvHeader(text, ['title', 'event', 'people']) && !looksLikeCsvHeader(text, ['order', 'title', 'event', 'people'])) {
+  if (isEntriesCsv(text) && !isShowCsv(text)) {
     return fail('This looks like an entries file. Use it on the Entries page.')
   }
-  if (source === 'file' || looksLikeCsvHeader(text, ['order', 'title', 'event', 'people'])) {
+  if (source === 'file' || isShowCsv(text)) {
+    if (looksLikeCsvHeader(text, ['order', 'title', 'event', 'people'])) {
+      return actsFromCsv(
+        text,
+        { event: 2, people: 3, percentage: -1 },
+        ['order', 'title', 'event', 'people'],
+      )
+    }
+    if (looksLikeCsvHeader(text, ['order', 'event', 'people', 'together'])) {
+      return actsFromCsv(
+        text,
+        { event: 1, people: 2, percentage: -1, together: 3 },
+        ['order', 'event', 'people', 'together'],
+      )
+    }
     return actsFromCsv(
       text,
-      { title: 1, event: 2, people: 3, percentage: -1 },
-      ['order', 'title', 'event', 'people'],
+      { event: 1, people: 2, percentage: -1 },
+      ['order', 'event', 'people'],
     )
   }
   const acts: ActRow[] = []
@@ -231,18 +295,52 @@ export function parseShow(text: string, source: 'paste' | 'file'): ParseResult<A
   return { ok: true, value: acts }
 }
 
-const ACT_RULES = `Rules:
-- Reply with only the reformatted text. No title, no bullets, no numbering, and no code fence.
-- One act per line.
-- Each line is the event, then " — " (space, em dash, space), then the people separated by commas.
-- If an act has a title, put the title first, then " | ", then the event and people.
-- An act with nobody in it is just the event name.
-- Keep names and event names as written.
+const CAST_SIZE_RULES = `Common event names and typical cast sizes (split into separate acts when the source lists more than one cast):
+- Singles: 1 person per act. "Singles: Alex + Jordan" → two Singles lines.
+- Pairs: 2 people per act. "2 pairs" or "Pairs: Alex + Jordan    Taylor + Morgan" → two Pairs lines (never one line with 4 people).
+- Double Dutch 3 / DD3: 3 people per act.
+- Double Dutch 4 / DD4: 4 people per act.
+- Group Routine, Big Double Dutch, Traveler, Long Rope: keep everyone listed on that one act.
+- If the source only names an act with no cast, output just the event name.
+- Prefer these common event names when the source is clear; otherwise keep the event name as written.`
 
-Examples:
+const ACT_FORMAT_RULES = `Format:
+- Reply with only the reformatted text. No title, no bullets, no numbering, and no code fence.
+- One act per line (one cast / one piece).
+- Each line is the event, then " — " (space, em dash, space), then the people separated by commas.
+- An act with nobody listed is just the event name.
+- Keep people names as written.
+- Never merge two separate casts onto one line just because they share an event type.`
+
+const CONCURRENCY_RULES = `Same-time acts (show order only):
+- When the source shows two (or more) casts happening together — e.g. "Pairs: Alex + Jordan     Taylor Morgan", or two acts joined with "+" on one cue — output each cast on its own line.
+- Prefix every line after the first in that simultaneous group with "＆ " (fullwidth ampersand, then a space) so they share one show number.
+- Do NOT use "＆ " merely because two acts are the same event type back-to-back; only when they are meant to run at the same time.
+- Ordinary consecutive acts (different cues) get no "＆ " prefix.`
+
+const ACT_EXAMPLES_ENTRIES = `Examples:
+Singles — Alex
+Pairs — Jordan, Taylor
 Pairs — Morgan, Casey
-Friday finale | Traveler — Alex, Jordan, Taylor
-Singles`
+Double Dutch 3 — Riley, Sam, Quinn
+Double Dutch 4 — Alex, Jordan, Taylor, Morgan
+Group Routine — Alex, Jordan, Taylor, Morgan, Casey, Riley, Sam, Quinn
+Big Double Dutch — Casey, Riley, Sam, Quinn
+Traveler — Alex, Jordan, Taylor, Morgan, Casey, Riley, Sam, Quinn
+Long Rope — Alex, Jordan, Taylor, Morgan`
+
+const ACT_EXAMPLES_SHOW = `Examples:
+Singles — Alex
+Pairs — Jordan, Taylor
+＆ Pairs — Morgan, Casey
+Double Dutch 3 — Riley, Sam, Quinn
+＆ Double Dutch 3 — Alex, Jordan, Taylor
+Singles — Morgan
+＆ Singles — Casey
+Double Dutch 4 — Riley, Sam, Quinn, Alex
+Group Routine — Alex, Jordan, Taylor, Morgan, Casey, Riley, Sam, Quinn
+Traveler — Alex, Jordan, Taylor, Morgan, Casey, Riley, Sam, Quinn
+Long Rope — Jordan, Taylor, Morgan, Casey`
 
 export function aiPrompt(kind: 'people' | 'events' | 'entries' | 'show'): string {
   if (kind === 'people') {
@@ -265,19 +363,36 @@ Rules:
 - Reply with only the event names. No title, no bullets, and no code fence.
 - One event per line.
 - Keep each name as written, including spaces.
+- Prefer common event names when clear: Singles, Pairs, Double Dutch 3, Double Dutch 4, Group Routine, Big Double Dutch, Traveler, Long Rope.
 
 If nothing is written under Source yet, ask me to paste the events. After I do, reply with only the reformatted list.
 
 Source:
 `
   }
-  const lead =
-    kind === 'show'
-      ? 'Rewrite the acts below, in the same order, so they can be pasted in as a show lineup.'
-      : 'Rewrite the acts below so they can be pasted in as a list of acts.'
-  return `${lead}
+  if (kind === 'entries') {
+    return `Rewrite the acts below so they can be pasted in as a list of acts (the catalog — not the show order).
 
-${ACT_RULES}
+${ACT_FORMAT_RULES}
+
+${CAST_SIZE_RULES}
+
+${ACT_EXAMPLES_ENTRIES}
+
+If nothing is written under Source yet, ask me to paste the acts. After I do, reply with only the reformatted list.
+
+Source:
+`
+  }
+  return `Rewrite the acts below, in the same order, so they can be pasted in as a show lineup.
+
+${ACT_FORMAT_RULES}
+
+${CAST_SIZE_RULES}
+
+${CONCURRENCY_RULES}
+
+${ACT_EXAMPLES_SHOW}
 
 If nothing is written under Source yet, ask me to paste the acts. After I do, reply with only the reformatted list.
 
@@ -293,22 +408,35 @@ export function eventsCsv(names: string[]): string {
   return toCsv([['name'], ...names.map((name) => [name])])
 }
 
-export function actText(act: Pick<ActRow, 'title' | 'event' | 'people'>): string {
-  const body = act.people.length ? `${act.event} — ${act.people.join(', ')}` : act.event
-  return act.title.trim() ? `${act.title.trim()} | ${body}` : body
+export function actText(
+  act: Pick<ActRow, 'event' | 'people'> & { withPrevious?: boolean },
+): string {
+  const body = act.people.length
+    ? `${act.event} — ${act.people.join(', ')}`
+    : act.event
+  return act.withPrevious ? `＆ ${body}` : body
 }
 
 export function entriesCsv(acts: ActRow[]): string {
   return toCsv([
-    ['title', 'event', 'people', 'percentage'],
-    ...acts.map((act) => [act.title, act.event, act.people.join('; '), act.percentage]),
+    ['event', 'people', 'percentage'],
+    ...acts.map((act) => [act.event, act.people.join('; '), act.percentage]),
   ])
 }
 
 export function showCsv(acts: ActRow[]): string {
+  let beat = 0
   return toCsv([
-    ['order', 'title', 'event', 'people'],
-    ...acts.map((act, index) => [String(index + 1), act.title, act.event, act.people.join('; ')]),
+    ['order', 'event', 'people', 'together'],
+    ...acts.map((act) => {
+      if (!act.withPrevious) beat++
+      return [
+        String(beat),
+        act.event,
+        act.people.join('; '),
+        act.withPrevious ? '1' : '',
+      ]
+    }),
   ])
 }
 
@@ -361,7 +489,6 @@ export function parseBackup(text: string): ParseResult<SessionBackup> {
     if (id) entryIds.add(id)
     entries.push({
       id,
-      name: typeof row.name === 'string' ? row.name : '',
       event: typeof row.event === 'string' ? row.event : '',
       eventId: typeof row.eventId === 'string' ? row.eventId : '',
       people: peopleList.value,
@@ -376,7 +503,11 @@ export function parseBackup(text: string): ParseResult<SessionBackup> {
     if (typeof row.entryId !== 'string' || !entryIds.has(row.entryId)) {
       return fail('This backup has a show slot pointing at a missing act.')
     }
-    show.push({ id: typeof row.id === 'string' && row.id ? row.id : '', entryId: row.entryId })
+    show.push({
+      id: typeof row.id === 'string' && row.id ? row.id : '',
+      entryId: row.entryId,
+      withPrevious: row.withPrevious === true,
+    })
   }
 
   const livePosition = typeof record.livePosition === 'number' && Number.isFinite(record.livePosition)

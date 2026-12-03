@@ -3,9 +3,10 @@ import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 import {
   connectLiveSession,
   eventLookup,
-  readLineup,
+  readLineupBeats,
   readLivePosition,
   type EntrySnapshot,
+  type LineupBeat,
   type LiveSession,
 } from '@/lib/session'
 import { observeDeepAll } from '@/lib/yjs'
@@ -51,9 +52,9 @@ function onSync(s: boolean) {
   synced.value = s
 }
 
-const showLineup = computed(() => {
+const showBeats = computed(() => {
   void tick.value
-  return session.value ? readLineup(session.value) : []
+  return session.value ? readLineupBeats(session.value) : []
 })
 
 const events = computed(() => {
@@ -61,7 +62,7 @@ const events = computed(() => {
   return session.value ? eventLookup(session.value.events) : null
 })
 
-const totalItems = computed(() => showLineup.value.length)
+const totalItems = computed(() => showBeats.value.length)
 
 const livePosition = computed(() => {
   void tick.value
@@ -73,7 +74,7 @@ const rows = computed(() => {
   return Array.from({ length: ROWS }, (_, i) => ({
     index: i,
     number: pos + i + 1,
-    item: showLineup.value[pos + i] ?? null,
+    beat: (showBeats.value[pos + i] ?? null) as LineupBeat | null,
   }))
 })
 
@@ -132,30 +133,48 @@ function toggleFullscreen() {
       </RouterLink>
     </div>
 
-    <!-- Every band is the same height and shares one fitted text size -->
-    <div v-fit-group class="bands" :style="{ '--rows': ROWS }">
+    <!-- One shared font-size for every band; v-fit-group shrinks it to fit width + height. -->
+    <div
+      v-fit-group
+      class="bands"
+      data-fit-max="72"
+      :style="{ '--rows': ROWS }"
+    >
       <div
         v-for="row in rows"
-        :key="row.item?.slotId ?? `empty-${row.index}`"
+        :key="row.beat?.items.map((item) => item.slotId).join('+') ?? `empty-${row.index}`"
         class="band"
-        :class="{ now: row.index === 0 && row.item }"
+        :class="{ now: row.index === 0 && row.beat }"
       >
-        <template v-if="row.item">
-          <div class="num">
+        <template v-if="row.beat">
+          <div class="num" aria-hidden="true">
             <span v-if="row.index === 0" class="now-tag">Now</span>
             {{ row.number }}
           </div>
           <div class="text" data-fit>
-            <div class="event" data-fit="x">{{ getEventName(row.item.entry) }}</div>
-            <div v-if="row.item.entry.people.length" class="people" data-fit="x">
-              <template v-for="(person, i) in row.item.entry.people" :key="person">
-                <span class="p">{{ person }}<span v-if="i < row.item.entry.people.length - 1" class="sep"> ·</span></span>{{ ' ' }}
-              </template>
+            <div
+              v-for="item in row.beat.items"
+              :key="item.slotId"
+              class="beat-act"
+            >
+              <div class="event" data-fit="x">{{ getEventName(item.entry) }}</div>
+              <div v-if="item.entry.people.length" class="people" data-fit="x">
+                <template v-for="(person, i) in item.entry.people" :key="person">
+                  <span class="p"
+                    >{{ person
+                    }}<span v-if="i < item.entry.people.length - 1" class="sep"> ·</span></span
+                  >{{ ' ' }}
+                </template>
+              </div>
             </div>
           </div>
         </template>
-        <div v-else-if="row.index === 0 || rows[row.index - 1]?.item" class="text end" data-fit>
-          <div>{{ totalItems ? 'End of show' : 'Ready' }}</div>
+        <div
+          v-else-if="row.index === 0 || rows[row.index - 1]?.beat"
+          class="text end"
+          data-fit
+        >
+          <div data-fit="x">{{ totalItems ? 'End of show' : 'Ready' }}</div>
         </div>
       </div>
     </div>
@@ -244,6 +263,8 @@ function toggleFullscreen() {
   display: grid;
   grid-template-rows: repeat(var(--rows), minmax(0, 1fr));
   padding: 4.5vh 0 2.5vh;
+  /* Starting size; v-fit-group overwrites this in px so em children scale. */
+  font-size: 32px;
   line-height: 1.05;
 }
 
@@ -252,8 +273,9 @@ function toggleFullscreen() {
   min-width: 0;
   display: flex;
   align-items: stretch;
-  gap: 0.5em;
-  padding: 0.5vh 2vw;
+  gap: 0.45em;
+  padding: 0.35em 2vw;
+  box-sizing: border-box;
 }
 
 .band:nth-child(even):not(.now) {
@@ -266,13 +288,14 @@ function toggleFullscreen() {
 }
 
 .num {
-  flex: 0 0 2.2ch;
+  flex: 0 0 auto;
+  min-width: 1.35em;
   display: flex;
   flex-direction: column;
   justify-content: center;
   align-items: flex-end;
   font-family: var(--font-mono), monospace;
-  font-size: 0.7em;
+  font-size: 0.88em;
   font-weight: 700;
   line-height: 1;
   color: var(--dim);
@@ -282,27 +305,40 @@ function toggleFullscreen() {
   font-family: var(--font-sans), sans-serif;
   font-size: 0.4em;
   font-weight: 800;
-  letter-spacing: 0.15em;
+  letter-spacing: 0.12em;
   text-transform: uppercase;
+  margin-bottom: 0.12em;
 }
 
 .now .num {
-  color: rgba(0, 0, 0, 0.6);
+  color: rgba(0, 0, 0, 0.55);
 }
 
 .text {
   flex: 1;
   min-width: 0;
+  min-height: 0;
   overflow: hidden;
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 2.2fr);
-  align-items: center;
-  column-gap: 0.7em;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 0.2em;
   font-weight: 800;
+  font-size: 1em;
+  line-height: 1.12;
+}
+
+.beat-act {
+  display: grid;
+  grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.6fr);
+  align-items: center;
+  column-gap: 0.65em;
+  min-width: 0;
 }
 
 .event {
   min-width: 0;
+  overflow: hidden;
   color: var(--accent);
 }
 
@@ -312,6 +348,7 @@ function toggleFullscreen() {
 
 .people {
   min-width: 0;
+  overflow: hidden;
 }
 
 .p {

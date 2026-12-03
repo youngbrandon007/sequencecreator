@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
   actText,
+  aiPrompt,
   entriesCsv,
   eventsCsv,
   parseActLine,
@@ -19,7 +20,7 @@ import {
 describe('CSV helpers', () => {
   it('round-trips quoted commas, escaped quotes, newlines, and strips BOM', () => {
     const rows = [
-      ['title', 'notes'],
+      ['event', 'notes'],
       ['Act, 1', 'He said "go"\nnow'],
     ]
     const csv = toCsv(rows)
@@ -52,11 +53,10 @@ describe('people and events parsing', () => {
 })
 
 describe('acts, entries, and show parsing', () => {
-  it('parses titled, untitled, and solo-event act lines', () => {
+  it('parses act lines and ignores a legacy title prefix', () => {
     assert.deepEqual(parseActLine('Finale | Pairs — Alice, Bob', 1), {
       ok: true,
       value: {
-        title: 'Finale',
         event: 'Pairs',
         people: ['Alice', 'Bob'],
         percentage: '',
@@ -66,7 +66,6 @@ describe('acts, entries, and show parsing', () => {
     assert.deepEqual(parseActLine('Singles - Alex', 2), {
       ok: true,
       value: {
-        title: '',
         event: 'Singles',
         people: ['Alex'],
         percentage: '',
@@ -76,7 +75,6 @@ describe('acts, entries, and show parsing', () => {
     assert.deepEqual(parseActLine('Traveler', 3), {
       ok: true,
       value: {
-        title: '',
         event: 'Traveler',
         people: [],
         percentage: '',
@@ -88,32 +86,138 @@ describe('acts, entries, and show parsing', () => {
 
   it('formats actText consistently with parseActLine', () => {
     assert.equal(
-      actText({ title: 'Opener', event: 'Pairs', people: ['Alice', 'Bob'] }),
-      'Opener | Pairs — Alice, Bob',
+      actText({ event: 'Pairs', people: ['Alice', 'Bob'] }),
+      'Pairs — Alice, Bob',
     )
-    assert.equal(actText({ title: '', event: 'Singles', people: [] }), 'Singles')
+    assert.equal(actText({ event: 'Singles', people: [] }), 'Singles')
+    assert.equal(
+      actText({ event: 'Pairs', people: ['Blake', 'Dylan'], withPrevious: true }),
+      '＆ Pairs — Blake, Dylan',
+    )
+  })
+
+  it('parses concurrent show lines and keeps separate pair casts', () => {
+    assert.deepEqual(parseActLine('＆ Pairs — Blake, Dylan', 2), {
+      ok: true,
+      value: {
+        event: 'Pairs',
+        people: ['Blake', 'Dylan'],
+        percentage: '',
+        line: 2,
+        withPrevious: true,
+      },
+    })
+    assert.deepEqual(parseActLine('+ Wheel — Corrine, Amy', 3), {
+      ok: true,
+      value: {
+        event: 'Wheel',
+        people: ['Corrine', 'Amy'],
+        percentage: '',
+        line: 3,
+        withPrevious: true,
+      },
+    })
+    const parsed = parseShow(
+      [
+        'Pairs — August, Kyle',
+        '＆ Pairs — Blake, Dylan',
+        'UC Jumpers DD Pairs — Tia, Allison, Drew, Dane',
+      ].join('\n'),
+      'paste',
+    )
+    assert.equal(parsed.ok, true)
+    if (parsed.ok) {
+      assert.equal(parsed.value.length, 3)
+      assert.equal(parsed.value[0]?.withPrevious, undefined)
+      assert.equal(parsed.value[1]?.withPrevious, true)
+      assert.deepEqual(parsed.value[2]?.people, ['Tia', 'Allison', 'Drew', 'Dane'])
+    }
+  })
+
+  it('aiPrompt explains cast sizes and show concurrency', () => {
+    const entries = aiPrompt('entries')
+    assert.match(entries, /Pairs: 2 people/)
+    assert.match(entries, /Double Dutch 3/)
+    assert.match(entries, /Long Rope/)
+    assert.match(entries, /Alex, Jordan, Taylor, Morgan/)
+    assert.doesNotMatch(entries, /UC Jumpers/)
+    assert.doesNotMatch(entries, /＆ /)
+
+    const show = aiPrompt('show')
+    assert.match(show, /＆ /)
+    assert.match(show, /same time/)
+    assert.match(show, /never one line with 4 people/)
+    assert.match(show, /Big Double Dutch/)
+    assert.doesNotMatch(show, /UC Jumpers/)
+    assert.doesNotMatch(show, /Jaewon|Stewart|Camille/)
   })
 
   it('round-trips entriesCsv and showCsv and rejects mismatched file types', () => {
     const acts = [
-      { title: 'Opener', event: 'Pairs', people: ['Alice', 'Bob'], percentage: '100', line: 2 },
-      { title: '', event: 'Singles', people: ['Charlie'], percentage: '50', line: 3 },
+      { event: 'Pairs', people: ['Alice', 'Bob'], percentage: '100', line: 2 },
+      { event: 'Singles', people: ['Charlie'], percentage: '50', line: 3 },
     ]
     const eCsv = entriesCsv(acts)
     const sCsv = showCsv(acts)
 
     assert.deepEqual(parseEntries(eCsv, 'file'), { ok: true, value: acts })
     assert.equal(parseEntries(sCsv, 'file').ok, false)
+    assert.match(sCsv, /order,event,people,together\n/)
 
     const parsedShow = parseShow(sCsv, 'file')
     assert.equal(parsedShow.ok, true)
     if (parsedShow.ok) {
       assert.deepEqual(
-        parsedShow.value.map((a) => ({ title: a.title, event: a.event, people: a.people })),
-        acts.map((a) => ({ title: a.title, event: a.event, people: a.people })),
+        parsedShow.value.map((a) => ({ event: a.event, people: a.people })),
+        acts.map((a) => ({ event: a.event, people: a.people })),
       )
     }
     assert.equal(parseShow(eCsv, 'file').ok, false)
+  })
+
+  it('round-trips showCsv together column for same-time acts', () => {
+    const acts = [
+      { event: 'Pairs', people: ['Alice', 'Bob'], percentage: '', line: 1 },
+      {
+        event: 'Pairs',
+        people: ['Blake', 'Dylan'],
+        percentage: '',
+        line: 2,
+        withPrevious: true,
+      },
+      { event: 'Singles', people: ['Charlie'], percentage: '', line: 3 },
+    ]
+    const csv = showCsv(acts)
+    assert.match(csv, /1,Pairs,Alice; Bob,\n/)
+    assert.match(csv, /1,Pairs,Blake; Dylan,1\n/)
+    assert.match(csv, /2,Singles,Charlie,\n/)
+
+    const parsed = parseShow(csv, 'file')
+    assert.equal(parsed.ok, true)
+    if (parsed.ok) {
+      assert.equal(parsed.value.length, 3)
+      assert.equal(parsed.value[0]?.withPrevious, undefined)
+      assert.equal(parsed.value[1]?.withPrevious, true)
+      assert.equal(parsed.value[2]?.withPrevious, undefined)
+      assert.deepEqual(parsed.value[1]?.people, ['Blake', 'Dylan'])
+    }
+  })
+
+  it('still imports legacy CSVs that include a title column', () => {
+    const legacyEntries = toCsv([
+      ['title', 'event', 'people', 'percentage'],
+      ['Opener', 'Pairs', 'Alice; Bob', '100'],
+    ])
+    const parsed = parseEntries(legacyEntries, 'file')
+    assert.equal(parsed.ok, true)
+    if (parsed.ok) {
+      assert.deepEqual(parsed.value[0], {
+        event: 'Pairs',
+        people: ['Alice', 'Bob'],
+        percentage: '100',
+        line: 2,
+      })
+    }
   })
 })
 
@@ -126,7 +230,6 @@ describe('parseBackup', () => {
       entries: [
         {
           id: 'a1',
-          name: 'Opening',
           event: 'Singles',
           eventId: 'e1',
           people: ['Alice'],
@@ -155,8 +258,8 @@ describe('parseBackup', () => {
           people: [],
           events: [],
           entries: [
-            { id: 'a1', name: '', event: 'Singles', eventId: '', people: [], percentage: '' },
-            { id: 'a1', name: '', event: 'Pairs', eventId: '', people: [], percentage: '' },
+            { id: 'a1', event: 'Singles', eventId: '', people: [], percentage: '' },
+            { id: 'a1', event: 'Pairs', eventId: '', people: [], percentage: '' },
           ],
           show: [],
           livePosition: 0,

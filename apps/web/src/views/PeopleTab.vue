@@ -21,7 +21,14 @@ import {
 import { useDeepTick } from '@/lib/yjs'
 import { plural, vFocus } from '@/lib/ui'
 
-const PEOPLE_SORT = ['name-asc', 'name-desc', 'used-desc', 'used-asc', 'unused-first'] as const
+const PEOPLE_SORT = [
+  'added',
+  'name-asc',
+  'name-desc',
+  'used-desc',
+  'used-asc',
+  'unused-first',
+] as const
 type PeopleSort = (typeof PEOPLE_SORT)[number]
 
 const props = defineProps<{ session: LiveSession }>()
@@ -31,11 +38,12 @@ const newPersonName = ref('')
 const editingId = ref<string | null>(null)
 const editingName = ref('')
 const editingOriginal = ref('')
-const sortMode = ref<PeopleSort>(readSortPref('peopleSort', 'name-asc', PEOPLE_SORT))
+const sortMode = ref<PeopleSort>(readSortPref('peopleSort', 'added', PEOPLE_SORT))
 
 watch(sortMode, (value) => writeSortPref('peopleSort', value))
 
 const sortOptions = [
+  { value: 'added', label: 'Added order' },
   { value: 'name-asc', label: 'Name A–Z' },
   { value: 'name-desc', label: 'Name Z–A' },
   { value: 'used-desc', label: 'Most used' },
@@ -56,6 +64,7 @@ const sortedPeople = computed(() => {
   void tick.value
   const list = props.session.people.toArray().map((m) => readPerson(m))
   const mode = sortMode.value
+  if (mode === 'added') return list
   return list.sort((a, b) => {
     const ua = usageOf(a)
     const ub = usageOf(b)
